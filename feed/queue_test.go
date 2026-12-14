@@ -11,12 +11,16 @@ import (
 // own stands in for an input's rule: these managers are the provider's.
 var own = map[string]bool{"Terraform": true, "HashiCorp": true}
 
+func obj(id string) watcher.Object {
+	return watcher.Object{ResourceType: "example_thing", IdentityJSON: id}
+}
+
 func sig(id, rv string, at int, kinds []watcher.ChangeKind, managers ...string) watcher.Signal {
 	echo := len(managers) > 0
 	for _, m := range managers {
 		echo = echo && own[m]
 	}
-	return watcher.Signal{IdentityJSON: id, ResourceVersion: rv, Kinds: kinds, Managers: managers, Echo: echo, ObservedAt: sec(at)}
+	return watcher.Signal{Object: obj(id), ResourceVersion: rv, Kinds: kinds, Managers: managers, Echo: echo, ObservedAt: sec(at)}
 }
 
 func sec(s int) time.Time { return time.Unix(int64(s), 0) }
@@ -59,11 +63,29 @@ func TestQueueMergesEcho(t *testing.T) {
 		{true, true, true}, {true, false, false}, {false, true, false}, {false, false, false},
 	} {
 		q := newQueue(10)
-		q.add(watcher.Signal{IdentityJSON: "a", Managers: []string{"role"}, Echo: tc.a, ObservedAt: sec(1)})
-		q.add(watcher.Signal{IdentityJSON: "a", Managers: []string{"role"}, Echo: tc.b, ObservedAt: sec(2)})
+		q.add(watcher.Signal{Object: obj("a"), Managers: []string{"role"}, Echo: tc.a, ObservedAt: sec(1)})
+		q.add(watcher.Signal{Object: obj("a"), Managers: []string{"role"}, Echo: tc.b, ObservedAt: sec(2)})
 		if got := q.take(1)[0]; got.Echo != tc.want {
 			t.Errorf("%v with %v: echo = %v, want %v", tc.a, tc.b, got.Echo, tc.want)
 		}
+	}
+}
+
+// One identity under two resource types is two objects, and never one signal.
+func TestQueueKeepsTypesApart(t *testing.T) {
+	q := newQueue(10)
+	a, b := sig("a", "1", 1, nil, "someone"), sig("a", "2", 2, nil, "Terraform")
+	b.ResourceType = "example_other"
+	q.add(a)
+	q.add(b)
+	batch := q.take(10)
+	if len(batch) != 2 || batch[0].ResourceVersion != "1" || batch[0].Echo || !batch[1].Echo {
+		t.Fatalf("took %+v", batch)
+	}
+	q.add(b)
+	q.putBack(batch)
+	if got := q.take(10); len(got) != 2 || got[0].ResourceType != a.ResourceType || got[1].ResourceType != b.ResourceType {
+		t.Errorf("after putBack: %+v", got)
 	}
 }
 
@@ -83,8 +105,8 @@ func TestQueueMergesByTime(t *testing.T) {
 	}
 }
 
-// A full queue never blocks: a new identity is dropped and a resync asked for;
-// an identity already queued still coalesces.
+// A full queue never blocks: a new object is dropped and a resync asked for;
+// an object already queued still coalesces.
 func TestQueueOverflowDropsToResync(t *testing.T) {
 	q := newQueue(2)
 	q.add(sig("a", "1", 1, []watcher.ChangeKind{watcher.Spec}))

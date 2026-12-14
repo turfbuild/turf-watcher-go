@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"sync"
 	"time"
 
@@ -43,7 +42,7 @@ type Config struct {
 	// CoalesceWindow is how long a signal waits for more events on the same
 	// object before it is sent. 2 s.
 	CoalesceWindow time.Duration
-	// MaxPending bounds the queue, in distinct identities. Overflow drops to
+	// MaxPending bounds the queue, in distinct objects. Overflow drops to
 	// a resync. 10,000.
 	MaxPending int
 	// MaxBatch bounds the signals one Post call takes from the queue. The
@@ -111,6 +110,7 @@ const (
 	notRefused    refusal = ""
 	notRegistered refusal = "not_registered"
 	unauthorized  refusal = "unauthorized"
+	engineTooOld  refusal = "engine_too_old"
 )
 
 // Feed feeds one provider type of one drift source. It is the Sink its Input
@@ -122,6 +122,7 @@ type Feed struct {
 	metrics feedMetrics
 	q       *queue
 	refetch chan struct{} // an answer carried another watch set version
+	beatNow chan struct{} // the engine has answered; a heartbeat need not wait its turn
 	warn    warnLimiter
 
 	// inputMu keeps Apply, Stop and Resync apart, and haveSet in step with
@@ -131,6 +132,7 @@ type Feed struct {
 	mu      sync.Mutex
 	input   Input  // Run's
 	wire    string // the provider type as posted: the engine's spelling once known
+	heard   bool   // the engine has answered a watch set read and has not refused since
 	haveSet bool   // a set is applied and the engine has not refused since
 	version int64
 	items   []watcher.WatchItem
@@ -160,6 +162,7 @@ func New(cfg Config, engine watcher.Engine) (*Feed, error) {
 		metrics: feedMetrics{cfg.Metrics, cfg.Provider, cfg.Source},
 		q:       newQueue(cfg.MaxPending),
 		refetch: make(chan struct{}, 1),
+		beatNow: make(chan struct{}, 1),
 		warn:    warnLimiter{every: cfg.WarnEvery, last: map[string]time.Time{}},
 	}, nil
 }
@@ -218,6 +221,8 @@ func (f *Feed) Ready() error {
 			return errors.New("the drift source is not registered at the engine for this provider type")
 		case refused == unauthorized:
 			return errors.New("the engine refused the watcher's credentials")
+		case refused == engineTooOld:
+			return watcher.ErrEngineTooOld
 		case !haveSet:
 			return errors.New("no watch set read yet")
 		}
@@ -250,7 +255,8 @@ func (f *Feed) heldVersion() int64 {
 
 // watchSetLoop follows the engine's watch set: a snapshot, then long polls.
 // While the engine cannot answer, the input keeps watching what it has; while
-// it refuses (not registered, unauthorized), the input is stopped.
+// it refuses (not registered, unauthorized) or is too old to serve this
+// watcher, the input is stopped.
 //
 // Until every workspace's identity table is built the snapshot is not Built,
 // and the loop polls it with backoff instead of applying it: anything sent
@@ -382,23 +388,37 @@ func (f *Feed) resyncLoop(ctx context.Context) {
 	}
 }
 
+// watching says whether a heartbeat would be true, or why not. None goes out
+// before the engine has answered a watch set read: one too old for this
+// watcher takes heartbeats as any other, and would read its objects less often
+// on the word of a watcher that watches nothing.
+func (f *Feed) watching() error {
+	f.mu.Lock()
+	heard := f.heard
+	f.mu.Unlock()
+	if !heard {
+		return errors.New("the engine has not answered with a watch set")
+	}
+	return f.input.Watching()
+}
+
 func (f *Feed) heartbeat(ctx context.Context) {
 	t := time.NewTicker(f.cfg.HeartbeatInterval)
 	defer t.Stop()
 	withheld := false
 	for {
-		if why := f.input.Watching(); why != nil {
+		if why := f.watching(); why != nil {
 			if !withheld {
 				level := slog.LevelWarn
 				if !f.applied() {
 					level = slog.LevelInfo // nothing to watch yet
 				}
-				f.log.Log(ctx, level, "the input is not watching; heartbeats wait until it is", "why", why)
+				f.log.Log(ctx, level, "not watching; heartbeats wait until it is", "why", why)
 			}
 			withheld = true
 		} else {
 			if withheld {
-				f.log.Info("the input is watching; heartbeats go out")
+				f.log.Info("watching; heartbeats go out")
 			}
 			withheld = false
 			f.beat(ctx)
@@ -407,6 +427,7 @@ func (f *Feed) heartbeat(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-f.beatNow:
 		}
 	}
 }
@@ -516,8 +537,8 @@ func (f *Feed) sendSignals(ctx context.Context, batch []entry) error {
 		return err
 	}
 	for _, sg := range signals {
-		// Metadata only: identity, kinds, version, managers.
-		f.log.Debug("signal", "identity", sg.IdentityJSON, "kinds", sg.Kinds, "rv", sg.ResourceVersion,
+		// Metadata only: type, identity, kinds, version, managers.
+		f.log.Debug("signal", "type", sg.ResourceType, "identity", sg.IdentityJSON, "kinds", sg.Kinds, "rv", sg.ResourceVersion,
 			"managers", sg.Managers, "echo", sg.Echo)
 	}
 	f.answered(ans)
@@ -577,7 +598,7 @@ func (f *Feed) answered(a watcher.Answer) {
 			"invalid", a.Events.Invalid, "received", a.Events.Received)
 	}
 	if a.Signals.Invalid > 0 {
-		f.warnf("signals.invalid", "the engine refused some signals as invalid: an identity it cannot parse, or a provider type the drift source is not registered for",
+		f.warnf("signals.invalid", "the engine refused some signals as invalid: no resource type, an identity it cannot parse, or a provider type the drift source is not registered for",
 			"invalid", a.Signals.Invalid)
 	}
 	if a.Resync.Invalid > 0 {
@@ -616,11 +637,24 @@ func (f *Feed) hold(batch []entry, posted int64) {
 }
 
 func isRefusal(err error) bool {
-	return errors.Is(err, watcher.ErrNotRegistered) || errors.Is(err, watcher.ErrUnauthorized)
+	return refusalOf(err) != notRefused
+}
+
+func refusalOf(err error) refusal {
+	switch {
+	case errors.Is(err, watcher.ErrNotRegistered):
+		return notRegistered
+	case errors.Is(err, watcher.ErrUnauthorized):
+		return unauthorized
+	case errors.Is(err, watcher.ErrEngineTooOld):
+		return engineTooOld
+	}
+	return notRefused
 }
 
 // refuse handles an error that is the engine's refusal: a source that is not
-// registered (404), or credentials refused (401, 403). It stops the input and
+// registered (404), credentials refused (401, 403), or an engine too old to
+// name resource types. It stops the input and
 // drops what is queued, since nothing can be delivered and the watch set is no
 // longer known; the watch-set loop keeps asking with backoff and starts over
 // when the engine answers. It reports whether err was one.
@@ -628,13 +662,8 @@ func isRefusal(err error) bool {
 // A caller other than the watch-set loop then cuts the long poll: one still
 // waiting would answer an unchanged version and leave nothing watched.
 func (f *Feed) refuse(err error) bool {
-	var why refusal
-	switch {
-	case errors.Is(err, watcher.ErrNotRegistered):
-		why = notRegistered
-	case errors.Is(err, watcher.ErrUnauthorized):
-		why = unauthorized
-	default:
+	why := refusalOf(err)
+	if why == notRefused {
 		return false
 	}
 	f.metrics.refusal(string(why), 1)
@@ -642,7 +671,7 @@ func (f *Feed) refuse(err error) bool {
 	f.mu.Lock()
 	changed, stop, held := f.refused != why, f.haveSet, f.held
 	f.refused = why
-	f.haveSet, f.items, f.held = false, nil, nil
+	f.heard, f.haveSet, f.items, f.held = false, false, nil, nil
 	f.mu.Unlock()
 	f.q.clear(held)
 	if stop {
@@ -657,16 +686,25 @@ func (f *Feed) refuse(err error) bool {
 		f.log.Error("the drift source is not registered at the engine for this provider type; stopped watching, asking again with backoff", "err", err)
 	case unauthorized:
 		f.log.Error("the engine refused the watcher's credentials; stopped watching, asking again with backoff (check the token file)", "err", err)
+	case engineTooOld:
+		f.log.Error("the engine is too old for this watcher; stopped watching, asking again with backoff", "err", err)
 	}
 	return true
 }
 
-// accepted clears a refusal once the engine answers a watch set read again.
+// accepted notes that the engine answered a watch set read, and clears a
+// refusal.
 func (f *Feed) accepted() {
 	f.mu.Lock()
-	was := f.refused
-	f.refused = notRefused
+	was, first := f.refused, !f.heard
+	f.refused, f.heard = notRefused, true
 	f.mu.Unlock()
+	if first {
+		select {
+		case f.beatNow <- struct{}{}:
+		default:
+		}
+	}
 	if was != notRefused {
 		f.log.Info("the engine answers the watcher again; resuming", "was", string(was))
 	}
@@ -689,7 +727,7 @@ func (f *Feed) logResync(req ResyncRequest, sent int, a watcher.Answer) {
 
 // Stats is a point-in-time view for tests and logs.
 type Stats struct {
-	// Version is the watch set version held, and Items how many identities it
+	// Version is the watch set version held, and Items how many objects it
 	// has. Items is zero while the engine refuses the watcher.
 	Version int64
 	Items   int
@@ -704,8 +742,7 @@ func (f *Feed) Stats() Stats {
 	return Stats{Version: f.version, Items: len(f.items), Held: len(f.held)}
 }
 
-// sameItems says whether two watch sets name the same identities, held by the
-// same resource types, in the same order (the engine sorts both). Resource
+// sameItems says whether two watch sets name the same objects in the same order (the engine sorts both). Resource
 // versions are not compared: they are the engine's last-seen values and move
 // without the set moving.
 func sameItems(a, b []watcher.WatchItem) bool {
@@ -713,7 +750,7 @@ func sameItems(a, b []watcher.WatchItem) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].IdentityJSON != b[i].IdentityJSON || !slices.Equal(a[i].Types, b[i].Types) {
+		if a[i].Object != b[i].Object {
 			return false
 		}
 	}

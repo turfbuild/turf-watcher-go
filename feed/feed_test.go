@@ -29,7 +29,12 @@ const (
 	source    = "test-source"
 )
 
-func id(name string) string { return fmt.Sprintf(`{"account":"1","name":%q}`, name) }
+// id is an object the tests watch.
+func id(name string) watcher.Object { return typed("example_thing", name) }
+
+func typed(typ, name string) watcher.Object {
+	return watcher.Object{ResourceType: typ, IdentityJSON: fmt.Sprintf(`{"account":"1","name":%q}`, name)}
+}
 
 type harness struct {
 	t    *testing.T
@@ -104,7 +109,7 @@ func startList(t *testing.T, cfg Config, names ...string) (*harness, *listInput)
 }
 
 func newListInput(t *testing.T, names ...string) *listInput {
-	in := &listInput{contract: contract{t: t}, objects: map[string]string{}}
+	in := &listInput{contract: contract{t: t}, objects: map[watcher.Object]string{}}
 	for _, n := range names {
 		in.objects[id(n)] = "1"
 	}
@@ -156,13 +161,13 @@ func at(rv string, n int) func([]watcher.ResyncItem) bool {
 	}
 }
 
-// awaitSignal waits for a signal on an identity.
-func (h *harness) awaitSignal(id string) watcher.Signal {
+// awaitSignal waits for a signal on an object.
+func (h *harness) awaitSignal(o watcher.Object) watcher.Signal {
 	h.t.Helper()
 	var got watcher.Signal
-	h.await("a signal on "+id, func() bool {
+	h.await("a signal on "+o.ResourceType+" "+o.IdentityJSON, func() bool {
 		for _, s := range h.eng.Signals() {
-			if s.IdentityJSON == id {
+			if s.Object == o {
 				got = s
 				return true
 			}
@@ -195,7 +200,7 @@ func TestSignalsAndResyncs(t *testing.T) {
 	}
 	h.eng.SetWatchSet(provider, id("a"), id("gone"))
 	items := h.awaitResync(0, anyItems)
-	if want := []watcher.ResyncItem{{IdentityJSON: id("a"), ResourceVersion: "1"}, {IdentityJSON: id("gone"), Absent: true}}; !reflect.DeepEqual(items, want) {
+	if want := []watcher.ResyncItem{{Object: id("a"), ResourceVersion: "1"}, {Object: id("gone"), Absent: true}}; !reflect.DeepEqual(items, want) {
 		t.Fatalf("first resync = %+v", items)
 	}
 	if got := in.requests()[0].Reasons; !reflect.DeepEqual(got, []Reason{{Startup, fmt.Sprintf("version %d", h.eng.Version())}}) {
@@ -286,11 +291,11 @@ func TestOutageReplays(t *testing.T) {
 
 // What a replaying input reports is only what it cannot see.
 func TestPartialResync(t *testing.T) {
-	in := &tailInput{contract: contract{t: t}, uncovered: []string{id("b")}}
+	in := &tailInput{contract: contract{t: t}, uncovered: []watcher.Object{id("b")}}
 	h := start(t, Config{}, signals.Limits{}, func(s Sink) Input { in.sink = s; return in })
 	h.eng.SetWatchSet(provider, id("a"), id("b"))
 	items := h.awaitResync(0, anyItems)
-	if want := []watcher.ResyncItem{{IdentityJSON: id("b"), Uncovered: true, Reason: "denied"}}; !reflect.DeepEqual(items, want) {
+	if want := []watcher.ResyncItem{{Object: id("b"), Uncovered: true, Reason: "denied"}}; !reflect.DeepEqual(items, want) {
 		t.Errorf("items = %+v", items)
 	}
 }
@@ -299,7 +304,7 @@ func TestPartialResync(t *testing.T) {
 func TestOverflowResyncs(t *testing.T) {
 	names := []string{"d0", "d1", "d2", "d3", "d4"}
 	h, in := startList(t, Config{MaxPending: 2}, names...)
-	ids := make([]string, len(names))
+	ids := make([]watcher.Object, len(names))
 	for i, n := range names {
 		ids[i] = id(n)
 	}
@@ -324,7 +329,7 @@ func TestOverflowResyncs(t *testing.T) {
 // the last overflowed.
 func TestOverflowingReplayFinishes(t *testing.T) {
 	h, in := startTail(t, Config{MaxPending: 2})
-	var ids []string
+	var ids []watcher.Object
 	for i := range 7 {
 		ids = append(ids, id(fmt.Sprintf("d%d", i)))
 	}
@@ -421,19 +426,19 @@ func TestAnswerRefetchesAStaleWatchSet(t *testing.T) {
 func TestResyncIsChunked(t *testing.T) {
 	in := newListInput(t)
 	h := start(t, Config{}, signals.Limits{ResyncItems: 2}, in.attach)
-	var ids []string
+	var ids []watcher.Object
 	for i := range 5 {
 		ids = append(ids, id(fmt.Sprintf("d%d", i)))
 	}
 	h.eng.SetWatchSet(provider, ids...)
 	h.await("three resync events", func() bool { return len(h.eng.Resyncs()) >= 3 })
-	var got []string
+	var got []watcher.Object
 	for i, r := range h.eng.Resyncs()[:3] {
 		if want := []int{2, 2, 1}[i]; len(r.Items) != want {
 			t.Errorf("chunk %d has %d items, want %d", i, len(r.Items), want)
 		}
 		for _, it := range r.Items {
-			got = append(got, it.IdentityJSON)
+			got = append(got, it.Object)
 		}
 	}
 	if !reflect.DeepEqual(got, ids) {
@@ -441,7 +446,7 @@ func TestResyncIsChunked(t *testing.T) {
 	}
 }
 
-// A watch set version that moves with the same identities (the version is
+// A watch set version that moves with the same objects (the version is
 // the source's) is not applied again, and costs no resync.
 func TestIdenticalWatchSetSkipsResync(t *testing.T) {
 	h, in := startList(t, Config{}, "a")
@@ -455,29 +460,83 @@ func TestIdenticalWatchSetSkipsResync(t *testing.T) {
 	}
 }
 
-// A change of the resource types alone reaches the input: what it watches for
-// an identity may depend on them.
-func TestChangedTypesAreApplied(t *testing.T) {
-	h, in := startList(t, Config{}, "a")
-	set := func(types ...string) {
-		h.eng.SetItems(provider, true, []watcher.WatchItem{{IdentityJSON: id("a"), Types: types}})
+// Two resource types with one identity are two objects: each has its own
+// signals, version and coverage, and neither stands in for the other.
+func TestTypesOfOneIdentityStayApart(t *testing.T) {
+	bucket, versioning, policy := typed("example_bucket", "b"), typed("example_bucket_versioning", "b"), typed("example_bucket_policy", "b")
+	in := newListInput(t)
+	in.objects[bucket], in.objects[versioning] = "1", "1"
+	in.denied = map[watcher.Object]bool{versioning: true}
+	h := start(t, Config{}, signals.Limits{}, in.attach)
+	h.eng.SetWatchSet(provider, bucket, versioning)
+	want := []watcher.ResyncItem{{Object: bucket, ResourceVersion: "1"}, {Object: versioning, Uncovered: true, Reason: "denied"}}
+	if items := h.awaitResync(0, anyItems); !reflect.DeepEqual(items, want) {
+		t.Errorf("first resync = %+v", items)
 	}
-	set("example_bucket")
-	h.awaitResync(0, anyItems)
-	set("example_bucket", "example_bucket_policy")
-	h.await("a second apply", func() bool { n, _ := in.counts(); return n == 2 })
-	in.mu.Lock()
-	got := in.set.Items[0].Types
-	in.mu.Unlock()
-	if !reflect.DeepEqual(got, []string{"example_bucket", "example_bucket_policy"}) {
-		t.Errorf("types applied = %v", got)
-	}
-	h.awaitResync(1, at("1", 1))
 
-	set("example_bucket", "example_bucket_policy")
-	h.await("the new version", func() bool { return h.f.Stats().Version == h.eng.Version() })
+	// Moved within one window: the queue does not merge them.
+	in.move(bucket, "2")
+	in.move(versioning, "3")
+	if a, b := h.awaitSignal(bucket), h.awaitSignal(versioning); a.ResourceVersion != "2" || b.ResourceVersion != "3" {
+		t.Errorf("signals %+v and %+v", a, b)
+	}
+
+	// A third type on the same identity is another object to watch.
+	h.eng.SetWatchSet(provider, bucket, policy, versioning)
+	h.awaitResync(1, func(it []watcher.ResyncItem) bool { return len(it) == 3 && it[1].Object == policy && it[1].Absent })
 	if n, _ := in.counts(); n != 2 {
-		t.Errorf("%d applies; the same types were applied again", n)
+		t.Errorf("%d sets applied, want 2", n)
+	}
+}
+
+// An engine that serves identities without resource types is too old. The
+// watcher watches nothing, says why, claims nothing by a heartbeat, and starts
+// over once the engine is upgraded.
+func TestEngineTooOld(t *testing.T) {
+	in := newListInput(t, "a")
+	h := start(t, Config{HeartbeatInterval: 10 * time.Millisecond}, signals.Limits{}, in.attach)
+	h.await("a heartbeat", func() bool { return h.eng.Heartbeats() > 0 })
+	typeless := []watcher.WatchItem{{Object: watcher.Object{IdentityJSON: id("a").IdentityJSON}}}
+	h.eng.SetItems(provider, true, typeless)
+	h.awaitReady("Turf 1.7.1 or later")
+	n := h.eng.Heartbeats()
+	time.Sleep(60 * time.Millisecond)
+	if got := h.eng.Heartbeats(); got > n+1 { // one may have been under way
+		t.Errorf("%d heartbeats to an engine too old", got-n)
+	}
+	if applies, _ := in.counts(); applies != 0 {
+		t.Errorf("%d sets applied", applies)
+	}
+
+	h.eng.SetWatchSet(provider, id("a")) // upgraded
+	h.awaitResync(0, at("1", 1))
+	h.awaitReady("")
+	n = h.eng.Heartbeats()
+	h.await("heartbeats", func() bool { return h.eng.Heartbeats() > n })
+
+	h.eng.SetItems(provider, true, typeless) // and back
+	h.awaitReady("Turf 1.7.1 or later")
+	h.await("the input to stop", func() bool { _, stops := in.counts(); return stops == 1 })
+}
+
+// A watcher that starts against an engine too old never heartbeats, not even
+// once before it has read the watch set.
+func TestNoHeartbeatBeforeTheEngineAnswers(t *testing.T) {
+	eng := signalstest.New(source, false)
+	eng.SetItems(provider, true, []watcher.WatchItem{{Object: watcher.Object{IdentityJSON: id("a").IdentityJSON}}})
+	srv := httptest.NewServer(eng)
+	t.Cleanup(func() { srv.CloseClientConnections(); srv.Close() })
+	client, err := signals.New(signals.Config{URL: srv.URL, Source: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := newListInput(t, "a")
+	f, stop := run(t, Config{HeartbeatInterval: 5 * time.Millisecond}, client, in.attach)
+	h := &harness{t: t, eng: eng, f: f, stop: stop}
+	h.awaitReady("Turf 1.7.1 or later")
+	time.Sleep(50 * time.Millisecond)
+	if n := eng.Heartbeats(); n != 0 {
+		t.Errorf("%d heartbeats", n)
 	}
 }
 
@@ -485,7 +544,7 @@ func TestChangedTypesAreApplied(t *testing.T) {
 // engine learns from it that the object is covered.
 func TestCoveredAgain(t *testing.T) {
 	in := newListInput(t, "a", "b")
-	in.denied = map[string]bool{id("b"): true}
+	in.denied = map[watcher.Object]bool{id("b"): true}
 	h := start(t, Config{}, signals.Limits{}, in.attach)
 	h.eng.SetWatchSet(provider, id("a"), id("b"))
 	if items := h.awaitResync(0, anyItems); !items[1].Uncovered {
@@ -495,14 +554,14 @@ func TestCoveredAgain(t *testing.T) {
 	in.denied = nil
 	in.objMu.Unlock()
 	h.f.RequestResync(Reason{Cause: Relist})
-	if items := h.awaitResync(1, anyItems); !reflect.DeepEqual(items[1], watcher.ResyncItem{IdentityJSON: id("b"), ResourceVersion: "1"}) {
+	if items := h.awaitResync(1, anyItems); !reflect.DeepEqual(items[1], watcher.ResyncItem{Object: id("b"), ResourceVersion: "1"}) {
 		t.Errorf("second resync = %+v", items)
 	}
 }
 
 // Signals the engine could not take while a workspace was building its
 // identity table are sent again once the watch set moves, even when the move
-// leaves the identities as they were.
+// leaves the objects as they were.
 func TestBuildingResendsAfterTheWatchSetMoves(t *testing.T) {
 	h, in := startList(t, Config{}, "a")
 	h.eng.SetWatchSet(provider, id("a"))

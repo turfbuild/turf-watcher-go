@@ -67,13 +67,13 @@ type Server struct {
 type set struct {
 	built bool
 	items []watcher.WatchItem
-	index map[string]bool // canonicalJSON of every item's identity
+	index map[watcher.Object]bool // every item's object, its identity canonical
 }
 
 func newSet(built bool, items []watcher.WatchItem) *set {
-	st := &set{built: built, items: items, index: make(map[string]bool, len(items))}
+	st := &set{built: built, items: items, index: make(map[watcher.Object]bool, len(items))}
 	for _, it := range items {
-		st.index[canonicalJSON(it.IdentityJSON)] = true
+		st.index[canonical(it.Object)] = true
 	}
 	return st
 }
@@ -124,16 +124,16 @@ func Canonical(provider string) string {
 	return provider
 }
 
-// SetWatchSet replaces provider's watch set with these identities, marks it
+// SetWatchSet replaces provider's watch set with these objects, marks it
 // built, moves the source's version and wakes every long poll.
-func (s *Server) SetWatchSet(provider string, identities ...string) {
-	s.setWatchSet(provider, true, true, identities)
+func (s *Server) SetWatchSet(provider string, objects ...watcher.Object) {
+	s.setWatchSet(provider, true, true, objects)
 }
 
 // SetWatchSetSilently is SetWatchSet with every long poll left asleep, as if
 // the wake-up were lost: only a fresh read or a post's answer shows it.
-func (s *Server) SetWatchSetSilently(provider string, identities ...string) {
-	s.setWatchSet(provider, true, false, identities)
+func (s *Server) SetWatchSetSilently(provider string, objects ...watcher.Object) {
+	s.setWatchSet(provider, true, false, objects)
 }
 
 // SetUnbuilt makes provider's watch set unbuilt (some workspace's table is not
@@ -143,6 +143,8 @@ func (s *Server) SetUnbuilt(provider string) {
 }
 
 // SetItems replaces provider's watch set with items and moves the version.
+// Items without a resource type are served so, as an engine before Turf 1.7.1
+// does.
 func (s *Server) SetItems(provider string, built bool, items []watcher.WatchItem) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -150,12 +152,12 @@ func (s *Server) SetItems(provider string, built bool, items []watcher.WatchItem
 	s.bumpLocked(true)
 }
 
-func (s *Server) setWatchSet(provider string, built, wake bool, identities []string) {
+func (s *Server) setWatchSet(provider string, built, wake bool, objects []watcher.Object) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var items []watcher.WatchItem
-	for _, id := range identities {
-		items = append(items, watcher.WatchItem{IdentityJSON: id})
+	for _, o := range objects {
+		items = append(items, watcher.WatchItem{Object: o})
 	}
 	s.sets[Canonical(provider)] = newSet(built, items)
 	s.bumpLocked(wake)
@@ -336,7 +338,7 @@ func (s *Server) servePost(w http.ResponseWriter, r *http.Request) {
 				ans.Signals.Invalid++
 				continue
 			}
-			id, ok := identityString(d.Identity)
+			obj, ok := s.objectLocked("signal", d.ResourceType, d.Identity)
 			if !ok {
 				ans.Signals.Invalid++
 				continue
@@ -346,7 +348,7 @@ func (s *Server) servePost(w http.ResponseWriter, r *http.Request) {
 				ans.Events.Unbound++
 				continue
 			}
-			sig := watcher.Signal{IdentityJSON: id, ResourceVersion: d.ResourceVersion, Managers: d.Managers, Echo: d.Echo, ObservedAt: at}
+			sig := watcher.Signal{Object: obj, ResourceVersion: d.ResourceVersion, Managers: d.Managers, Echo: d.Echo, ObservedAt: at}
 			for _, k := range d.Kinds {
 				sig.Kinds = append(sig.Kinds, watcher.ChangeKind(k))
 			}
@@ -356,7 +358,7 @@ func (s *Server) servePost(w http.ResponseWriter, r *http.Request) {
 			}
 			s.signals = append(s.signals, sig)
 			s.signalTypes = append(s.signalTypes, d.Provider)
-			if st.holds(id) {
+			if st.holds(obj) {
 				ans.Signals.Accepted++
 				ans.Signals.Marked++
 			} else {
@@ -394,17 +396,17 @@ func (s *Server) servePost(w http.ResponseWriter, r *http.Request) {
 			}
 			rs := Resync{Provider: d.Provider, Time: at, Items: []watcher.ResyncItem{}}
 			for _, it := range d.Items {
-				id, ok := identityString(it.Identity)
+				obj, ok := s.objectLocked("resync item", it.ResourceType, it.Identity)
 				if !ok {
 					ans.Resync.Invalid++
 					continue
 				}
-				rs.Items = append(rs.Items, watcher.ResyncItem{IdentityJSON: id, ResourceVersion: it.ResourceVersion,
+				rs.Items = append(rs.Items, watcher.ResyncItem{Object: obj, ResourceVersion: it.ResourceVersion,
 					Absent: it.Absent, Uncovered: it.Uncovered, Reason: it.Reason})
 				switch {
 				case it.Uncovered:
 					ans.Resync.Uncovered++
-				case !st.holds(id):
+				case !st.holds(obj):
 					ans.Resync.Unknown++
 				default:
 					ans.Resync.Recorded++
@@ -462,7 +464,21 @@ func (s *Server) typeLocked(provider string) (string, bool) {
 	return typ, true
 }
 
-func (st *set) holds(id string) bool { return st.index[canonicalJSON(id)] }
+func (st *set) holds(o watcher.Object) bool { return st.index[canonical(o)] }
+
+// objectLocked reads the object a signal or a resync item names. One without a
+// resource type is a watcher older than the engine, or broken.
+func (s *Server) objectLocked(what, typ string, identity json.RawMessage) (watcher.Object, bool) {
+	id, ok := identityString(identity)
+	if !ok {
+		return watcher.Object{}, false
+	}
+	if typ == "" {
+		s.violations = append(s.violations, fmt.Sprintf("a %s names no resource type: %s", what, id))
+		return watcher.Object{}, false
+	}
+	return watcher.Object{ResourceType: typ, IdentityJSON: id}, true
+}
 
 func (s *Server) serveWatchSet(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
@@ -512,7 +528,8 @@ func (s *Server) serveWatchSet(w http.ResponseWriter, r *http.Request) {
 			if st := s.sets[typ]; st != nil {
 				out.Built = st.built
 				for _, it := range st.items {
-					out.Items = append(out.Items, signals.WatchItemJSON{Identity: json.RawMessage(it.IdentityJSON), Types: it.Types, ResourceVersion: it.ResourceVersion})
+					out.Items = append(out.Items, signals.WatchItemJSON{ResourceType: it.ResourceType,
+						Identity: json.RawMessage(it.IdentityJSON), ResourceVersion: it.ResourceVersion})
 				}
 			}
 			out.TimedOut = held && timedOut
@@ -587,7 +604,8 @@ func (s *Server) WatchSetCalls() []WatchSetCall {
 }
 
 // Violations lists every way a post broke the contract: a bound exceeded, a
-// malformed envelope, a source other than the URL's.
+// malformed envelope, a source other than the URL's, an object with no
+// resource type.
 func (s *Server) Violations() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -641,6 +659,12 @@ func identityString(raw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	return b.String(), true
+}
+
+// canonical is an object with its identity in canonicalJSON.
+func canonical(o watcher.Object) watcher.Object {
+	o.IdentityJSON = canonicalJSON(o.IdentityJSON)
+	return o
 }
 
 // canonicalJSON is an identity with sorted keys and no nulls, for matching.

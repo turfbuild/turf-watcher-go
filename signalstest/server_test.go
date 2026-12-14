@@ -10,6 +10,7 @@ import (
 
 	"github.com/turfbuild/turf-watcher-go/signals"
 	"github.com/turfbuild/turf-watcher-go/signalstest"
+	"github.com/turfbuild/turf-watcher-go/watcher"
 )
 
 // The admin surface sets the watch set and reports every request it saw,
@@ -23,7 +24,7 @@ func TestAdmin(t *testing.T) {
 	defer srv.Close()
 
 	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/admin/watch-set", strings.NewReader(
-		`{"provider":"hashicorp/kubernetes","items":[{"identity":{"api_version":"v1","kind":"ConfigMap","name":"c","namespace":"n"},"types":["kubernetes_config_map_v1"]}]}`))
+		`{"provider":"hashicorp/kubernetes","items":[{"resource_type":"kubernetes_config_map_v1","identity":{"api_version":"v1","kind":"ConfigMap","name":"c","namespace":"n"}}]}`))
 	res, err := http.DefaultClient.Do(req)
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("PUT watch-set: %v %v", res, err)
@@ -36,7 +37,7 @@ func TestAdmin(t *testing.T) {
 	var ws signals.WatchSetJSON
 	_ = json.NewDecoder(res.Body).Decode(&ws)
 	if ws.Provider != "registry.opentofu.org/hashicorp/kubernetes" || len(ws.Items) != 1 || !ws.Built ||
-		len(ws.Items[0].Types) != 1 || ws.Items[0].Types[0] != "kubernetes_config_map_v1" {
+		ws.Items[0].ResourceType != "kubernetes_config_map_v1" {
 		t.Errorf("watch set = %+v", ws)
 	}
 	body := `[{"specversion":"1.0","type":"build.turf.heartbeat","source":"prod-east","id":"a1","data":{"provider":"hashicorp/kubernetes"}}]`
@@ -91,28 +92,35 @@ func TestRefusals(t *testing.T) {
 }
 
 // An identity is any JSON object: the endpoint matches its attributes and
-// values and knows no platform's shape.
+// values and knows no platform's shape. The resource type is part of the name,
+// and one left out is a breach.
 func TestIdentitiesOfAnyShape(t *testing.T) {
 	fake := signalstest.New("prod-account", false)
 	served := `{"account_id":"111122223333","function_name":"checkout","qualifier":null,"region":"us-east-1"}`
-	fake.SetWatchSet("hashicorp/aws", served)
+	fn := watcher.Object{ResourceType: "aws_lambda_function", IdentityJSON: served}
+	fake.SetWatchSet("hashicorp/aws", fn)
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 	postPath, _ := signals.Paths("prod-account", false)
-	event := func(id, identity string) string {
-		return `{"specversion":"1.0","type":"build.turf.signal","source":"prod-account","id":"` + id + `","data":{"provider":"hashicorp/aws","kinds":[],"identity":` + identity + `}}`
+	event := func(id, typ, identity string) string {
+		return `{"specversion":"1.0","type":"build.turf.signal","source":"prod-account","id":"` + id + `","data":{"provider":"hashicorp/aws","kinds":[],"resource_type":"` + typ + `","identity":` + identity + `}}`
 	}
-	body := "[" + event("a1", served) + "," + event("a2", `{"account_id":"111122223333","function_name":"other","region":"us-east-1"}`) + "]"
+	body := "[" + event("a1", "aws_lambda_function", served) + "," +
+		event("a2", "aws_lambda_function", `{"account_id":"111122223333","function_name":"other","region":"us-east-1"}`) + "," +
+		event("a3", "aws_lambda_alias", served) + "," + event("a4", "", served) + "]"
 	res, err := http.Post(srv.URL+postPath, signals.ContentTypeBatch, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var ans signals.AnswerJSON
 	_ = json.NewDecoder(res.Body).Decode(&ans)
-	if ans.Signals.Accepted != 1 || ans.Signals.Unknown != 1 || ans.Signals.Invalid != 0 {
+	if ans.Signals.Accepted != 1 || ans.Signals.Unknown != 2 || ans.Signals.Invalid != 1 {
 		t.Errorf("answer = %+v", ans)
 	}
-	if got := fake.Signals()[0].IdentityJSON; got != served {
-		t.Errorf("recorded identity %s, want it as served", got)
+	if got := fake.Signals()[0].Object; got != fn {
+		t.Errorf("recorded object %v, want it as served", got)
+	}
+	if v := fake.Violations(); len(v) != 1 || !strings.Contains(v[0], "no resource type") {
+		t.Errorf("violations = %v", v)
 	}
 }

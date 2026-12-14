@@ -34,7 +34,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}, []string{"provider", "source", "type"}),
 		refusals: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "turf_watcher_refusals_total",
-			Help: "What the engine refused or could not place, by reason: not_registered and unauthorized count answers; " +
+			Help: "What the engine refused or could not place, by reason: not_registered, unauthorized and engine_too_old count answers; " +
 				"events_invalid, events_unbound, signals_invalid, signals_unknown and resync_invalid count events or items.",
 		}, []string{"provider", "source", "reason"}),
 		resyncs: prometheus.NewCounterVec(prometheus.CounterOpts{

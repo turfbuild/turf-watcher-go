@@ -22,12 +22,18 @@ import (
 )
 
 const (
-	source    = "prod-east"
-	provider  = "hashicorp/kubernetes"
-	canonical = "registry.opentofu.org/hashicorp/kubernetes"
-	deployID  = `{"api_version":"apps/v1","kind":"Deployment","name":"checkout","namespace":"shop"}`
-	cmID      = `{"api_version":"v1","kind":"ConfigMap","name":"flags","namespace":"shop"}`
-	widgetID  = `{"api_version":"example.io/v1","kind":"Widget","name":"w1","namespace":"shop"}`
+	source     = "prod-east"
+	provider   = "hashicorp/kubernetes"
+	canonical  = "registry.opentofu.org/hashicorp/kubernetes"
+	deployJSON = `{"api_version":"apps/v1","kind":"Deployment","name":"checkout","namespace":"shop"}`
+	cmJSON     = `{"api_version":"v1","kind":"ConfigMap","name":"flags","namespace":"shop"}`
+	widgetJSON = `{"api_version":"example.io/v1","kind":"Widget","name":"w1","namespace":"shop"}`
+)
+
+var (
+	deployID = watcher.Object{ResourceType: "kubernetes_deployment_v1", IdentityJSON: deployJSON}
+	cmID     = watcher.Object{ResourceType: "kubernetes_config_map_v1", IdentityJSON: cmJSON}
+	widgetID = watcher.Object{ResourceType: "kubernetes_manifest", IdentityJSON: widgetJSON}
 )
 
 func setup(t *testing.T, cfg signals.Config, scopesOff bool) (*signals.Client, *signalstest.Server) {
@@ -72,12 +78,12 @@ func TestEventShapes(t *testing.T) {
 	at := time.Date(2026, 11, 22, 19, 4, 11, 0, time.UTC)
 	ans, err := c.Post(context.Background(), watcher.Batch{
 		Provider: canonical,
-		Signals: []watcher.Signal{{IdentityJSON: deployID, Kinds: []watcher.ChangeKind{watcher.Spec}, ResourceVersion: "8812345",
+		Signals: []watcher.Signal{{Object: deployID, Kinds: []watcher.ChangeKind{watcher.Spec}, ResourceVersion: "8812345",
 			Managers: []string{"kubectl-edit"}, ObservedAt: at}},
 		Resync: &watcher.Resync{ObservedAt: at, Items: []watcher.ResyncItem{
-			{IdentityJSON: deployID, ResourceVersion: "8812399"},
-			{IdentityJSON: cmID, Absent: true},
-			{IdentityJSON: widgetID, Uncovered: true, Reason: "forbidden"},
+			{Object: deployID, ResourceVersion: "8812399"},
+			{Object: cmID, Absent: true},
+			{Object: widgetID, Uncovered: true, Reason: "forbidden"},
 		}},
 		Heartbeat: true, HeartbeatAt: at,
 	})
@@ -94,13 +100,13 @@ func TestEventShapes(t *testing.T) {
 	golden := `[
 	  {"specversion":"1.0","type":"build.turf.signal","source":"prod-east","time":"2026-11-22T19:04:11Z",
 	   "data":{"provider":"registry.opentofu.org/hashicorp/kubernetes",
-	     "identity":{"api_version":"apps/v1","kind":"Deployment","name":"checkout","namespace":"shop"},
+	     "resource_type":"kubernetes_deployment_v1","identity":{"api_version":"apps/v1","kind":"Deployment","name":"checkout","namespace":"shop"},
 	     "kinds":["spec"],"resource_version":"8812345","managers":["kubectl-edit"],"echo":false}},
 	  {"specversion":"1.0","type":"build.turf.resync","source":"prod-east","time":"2026-11-22T19:04:11Z",
 	   "data":{"provider":"registry.opentofu.org/hashicorp/kubernetes","items":[
-	     {"identity":{"api_version":"apps/v1","kind":"Deployment","name":"checkout","namespace":"shop"},"resource_version":"8812399"},
-	     {"identity":{"api_version":"v1","kind":"ConfigMap","name":"flags","namespace":"shop"},"absent":true},
-	     {"identity":{"api_version":"example.io/v1","kind":"Widget","name":"w1","namespace":"shop"},"uncovered":true,"reason":"forbidden"}]}},
+	     {"resource_type":"kubernetes_deployment_v1","identity":{"api_version":"apps/v1","kind":"Deployment","name":"checkout","namespace":"shop"},"resource_version":"8812399"},
+	     {"resource_type":"kubernetes_config_map_v1","identity":{"api_version":"v1","kind":"ConfigMap","name":"flags","namespace":"shop"},"absent":true},
+	     {"resource_type":"kubernetes_manifest","identity":{"api_version":"example.io/v1","kind":"Widget","name":"w1","namespace":"shop"},"uncovered":true,"reason":"forbidden"}]}},
 	  {"specversion":"1.0","type":"build.turf.heartbeat","source":"prod-east","time":"2026-11-22T19:04:11Z",
 	   "data":{"provider":"registry.opentofu.org/hashicorp/kubernetes"}}
 	]`
@@ -137,23 +143,24 @@ func TestEmptyResync(t *testing.T) {
 // exactly as the engine served them, whatever their key order.
 func TestIdentityEchoedVerbatim(t *testing.T) {
 	c, fake := setup(t, signals.Config{}, false)
-	odd := `{"name":"checkout","namespace":"shop","kind":"Deployment","api_version":"apps/v1"}`
-	fake.SetItems(provider, true, []watcher.WatchItem{{IdentityJSON: odd, ResourceVersion: "7"}})
+	const oddJSON = `{"name":"checkout","namespace":"shop","kind":"Deployment","api_version":"apps/v1"}`
+	odd := watcher.Object{ResourceType: "kubernetes_deployment", IdentityJSON: oddJSON}
+	fake.SetItems(provider, true, []watcher.WatchItem{{Object: odd, ResourceVersion: "7"}})
 	ws, err := c.WatchSet(context.Background(), provider, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ws.Items) != 1 || ws.Items[0].IdentityJSON != odd || ws.Items[0].ResourceVersion != "7" || ws.Provider != canonical || !ws.Built {
+	if len(ws.Items) != 1 || ws.Items[0].Object != odd || ws.Items[0].ResourceVersion != "7" || ws.Provider != canonical || !ws.Built {
 		t.Fatalf("watch set = %+v", ws)
 	}
 	if _, err := c.Post(context.Background(), watcher.Batch{Provider: ws.Provider,
-		Signals: []watcher.Signal{{IdentityJSON: ws.Items[0].IdentityJSON, Kinds: []watcher.ChangeKind{watcher.Deleted}}},
-		Resync:  &watcher.Resync{Items: []watcher.ResyncItem{{IdentityJSON: ws.Items[0].IdentityJSON, Absent: true}}},
+		Signals: []watcher.Signal{{Object: ws.Items[0].Object, Kinds: []watcher.ChangeKind{watcher.Deleted}}},
+		Resync:  &watcher.Resync{Items: []watcher.ResyncItem{{Object: ws.Items[0].Object, Absent: true}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	body := string(fake.Posts()[0].Body)
-	if n := strings.Count(body, `"identity":`+odd); n != 2 {
+	if n := strings.Count(body, `"resource_type":"kubernetes_deployment","identity":`+oddJSON); n != 2 {
 		t.Errorf("identity echoed %d times verbatim, want 2: %s", n, body)
 	}
 	for _, ev := range fake.Posts()[0].Events {
@@ -171,38 +178,46 @@ func TestIdentityEchoedVerbatim(t *testing.T) {
 	}
 }
 
-// The resource types that hold an identity come through as served, and their
-// absence, from an engine that predates them, is no error. No event names them.
-func TestWatchSetTypes(t *testing.T) {
+// A watch set with an item that names no resource type is an engine too old,
+// whatever else it holds. An empty one says nothing of the engine's age.
+func TestEngineTooOld(t *testing.T) {
 	c, fake := setup(t, signals.Config{}, false)
-	types := []string{"aws_s3_bucket", "aws_s3_bucket_versioning"}
-	fake.SetItems(provider, true, []watcher.WatchItem{{IdentityJSON: deployID, Types: types}, {IdentityJSON: cmID}})
-	ws, err := c.WatchSet(context.Background(), provider, -1)
-	if err != nil {
-		t.Fatal(err)
+	fake.SetItems(provider, true, []watcher.WatchItem{{Object: cmID}, {Object: watcher.Object{IdentityJSON: deployJSON}}})
+	_, err := c.WatchSet(context.Background(), provider, -1)
+	if !errors.Is(err, watcher.ErrEngineTooOld) || !strings.Contains(err.Error(), "needs Turf 1.7.1 or later") {
+		t.Errorf("err = %v", err)
 	}
-	if len(ws.Items) != 2 || !reflect.DeepEqual(ws.Items[0].Types, types) || ws.Items[1].Types != nil {
-		t.Errorf("items = %+v", ws.Items)
-	}
-	if b, _ := json.Marshal(signals.WatchItemJSON{Identity: json.RawMessage(cmID)}); strings.Contains(string(b), "types") {
-		t.Errorf("an item without types names them: %s", b)
+	fake.SetWatchSet(provider)
+	if _, err := c.WatchSet(context.Background(), provider, -1); err != nil {
+		t.Errorf("an empty set: %v", err)
 	}
 }
 
-// An identity that is not a JSON object is never sent.
-func TestIdentityMustBeAnObject(t *testing.T) {
+// An identity that is not a JSON object is never sent, nor an object without
+// its resource type.
+func TestObjectsMustBeNamed(t *testing.T) {
 	c, fake := setup(t, signals.Config{}, false)
-	_, err := c.Post(context.Background(), watcher.Batch{Provider: provider,
-		Signals: []watcher.Signal{{IdentityJSON: `"apps/v1 Deployment shop/checkout"`}}})
-	if err == nil || len(fake.Posts()) != 0 {
-		t.Errorf("err = %v, posts = %d", err, len(fake.Posts()))
+	for _, o := range []watcher.Object{
+		{ResourceType: "kubernetes_deployment_v1", IdentityJSON: `"apps/v1 Deployment shop/checkout"`},
+		{IdentityJSON: deployJSON},
+	} {
+		for _, b := range []watcher.Batch{
+			{Signals: []watcher.Signal{{Object: o}}},
+			{Resync: &watcher.Resync{Items: []watcher.ResyncItem{{Object: o}}}},
+		} {
+			b.Provider = provider
+			if _, err := c.Post(context.Background(), b); err == nil || len(fake.Posts()) != 0 {
+				t.Errorf("%+v: err = %v, posts = %d", b, err, len(fake.Posts()))
+			}
+		}
 	}
 }
 
-func identities(n int) []string {
-	out := make([]string, n)
+func objects(n int) []watcher.Object {
+	out := make([]watcher.Object, n)
 	for i := range out {
-		out[i] = fmt.Sprintf(`{"api_version":"v1","kind":"ConfigMap","name":"c%05d","namespace":"n"}`, i)
+		out[i] = watcher.Object{ResourceType: "kubernetes_config_map_v1",
+			IdentityJSON: fmt.Sprintf(`{"api_version":"v1","kind":"ConfigMap","name":"c%05d","namespace":"n"}`, i)}
 	}
 	return out
 }
@@ -230,16 +245,16 @@ func TestSplitting(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c, fake := setup(t, signals.Config{}, false)
-			ids := identities(max(tc.signals, tc.resyncItems))
+			ids := objects(max(tc.signals, tc.resyncItems))
 			fake.SetWatchSet(provider, ids...)
 			b := watcher.Batch{Provider: provider, Heartbeat: tc.heartbeat}
 			for _, id := range ids[:tc.signals] {
-				b.Signals = append(b.Signals, watcher.Signal{IdentityJSON: id, Kinds: []watcher.ChangeKind{watcher.Data}})
+				b.Signals = append(b.Signals, watcher.Signal{Object: id, Kinds: []watcher.ChangeKind{watcher.Data}})
 			}
 			if tc.resyncItems > 0 {
 				b.Resync = &watcher.Resync{}
 				for _, id := range ids[:tc.resyncItems] {
-					b.Resync.Items = append(b.Resync.Items, watcher.ResyncItem{IdentityJSON: id, ResourceVersion: "1"})
+					b.Resync.Items = append(b.Resync.Items, watcher.ResyncItem{Object: id, ResourceVersion: "1"})
 				}
 			}
 			ans, err := c.Post(context.Background(), b)
@@ -286,10 +301,10 @@ func TestSplitting(t *testing.T) {
 				t.Errorf("violations: %v", v)
 			}
 			// The items arrive whole and in order.
-			var got []string
+			var got []watcher.Object
 			for _, r := range fake.Resyncs() {
 				for _, it := range r.Items {
-					got = append(got, it.IdentityJSON)
+					got = append(got, it.Object)
 				}
 			}
 			if !reflect.DeepEqual(got, ids[:tc.resyncItems]) && tc.resyncItems > 0 {
@@ -550,7 +565,7 @@ func TestBuilding(t *testing.T) {
 	fake.SetWatchSet(provider, deployID)
 	fake.SetBuilding(1)
 	ans, err := c.Post(context.Background(), watcher.Batch{Provider: provider,
-		Signals: []watcher.Signal{{IdentityJSON: deployID, Kinds: []watcher.ChangeKind{watcher.Spec}}}})
+		Signals: []watcher.Signal{{Object: deployID, Kinds: []watcher.ChangeKind{watcher.Spec}}}})
 	if err != nil || !ans.Signals.Building || ans.Signals.Accepted != 0 {
 		t.Errorf("building answer = %+v, %v", ans, err)
 	}

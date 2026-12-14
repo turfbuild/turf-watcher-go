@@ -7,7 +7,8 @@
 //     signals, resyncs and heartbeats, and answers the engine's counts and the
 //     source's watch set version;
 //   - WatchSet takes {provider, version?, ceiling_ms?} and answers the watch
-//     set for that provider type, at once or by long poll.
+//     set for that provider type, at once or by long poll. One whose items
+//     name no resource type is watcher.ErrEngineTooOld.
 //
 // With scopes on (the engine's default) both live under
 // /restate/scope/<source>/call/turf.Signals/<source>/; with scopes off under
@@ -155,11 +156,15 @@ func (c *Client) WatchSet(ctx context.Context, provider string, since int64) (wa
 	ws := watcher.WatchSet{Version: out.Version, Provider: out.Provider, Built: out.Built,
 		TimedOut: out.TimedOut, Capped: out.Capped, Items: make([]watcher.WatchItem, 0, len(out.Items))}
 	for _, it := range out.Items {
+		if it.ResourceType == "" {
+			return watcher.WatchSet{}, fmt.Errorf("turf.Signals/WatchSet: %w", watcher.ErrEngineTooOld)
+		}
 		id := bytes.TrimSpace(it.Identity)
 		if len(id) == 0 || id[0] != '{' {
 			return watcher.WatchSet{}, fmt.Errorf("turf.Signals/WatchSet: an item's identity is not a JSON object: %s", truncate(string(id)))
 		}
-		ws.Items = append(ws.Items, watcher.WatchItem{IdentityJSON: string(id), Types: it.Types, ResourceVersion: it.ResourceVersion})
+		ws.Items = append(ws.Items, watcher.WatchItem{
+			Object: watcher.Object{ResourceType: it.ResourceType, IdentityJSON: string(id)}, ResourceVersion: it.ResourceVersion})
 	}
 	return ws, nil
 }
@@ -224,11 +229,11 @@ func (c *Client) events(b watcher.Batch) ([]typedEvent, error) {
 		return nil
 	}
 	for _, s := range b.Signals {
-		id, err := identity(s.IdentityJSON)
+		id, err := identity(s.Object)
 		if err != nil {
 			return nil, err
 		}
-		d := SignalData{Provider: b.Provider, Identity: id, Kinds: make([]string, 0, len(s.Kinds)),
+		d := SignalData{Provider: b.Provider, ResourceType: s.ResourceType, Identity: id, Kinds: make([]string, 0, len(s.Kinds)),
 			ResourceVersion: s.ResourceVersion, Managers: s.Managers, Echo: s.Echo}
 		for _, k := range s.Kinds {
 			d.Kinds = append(d.Kinds, string(k))
@@ -243,12 +248,12 @@ func (c *Client) events(b watcher.Batch) ([]typedEvent, error) {
 			end := min(start+c.cfg.Limits.ResyncItems, len(items))
 			d := ResyncData{Provider: b.Provider, Items: make([]ResyncItemData, 0, end-start)}
 			for _, it := range items[start:end] {
-				id, err := identity(it.IdentityJSON)
+				id, err := identity(it.Object)
 				if err != nil {
 					return nil, err
 				}
-				d.Items = append(d.Items, ResyncItemData{Identity: id, ResourceVersion: it.ResourceVersion,
-					Absent: it.Absent, Uncovered: it.Uncovered, Reason: it.Reason})
+				d.Items = append(d.Items, ResyncItemData{ResourceType: it.ResourceType, Identity: id,
+					ResourceVersion: it.ResourceVersion, Absent: it.Absent, Uncovered: it.Uncovered, Reason: it.Reason})
 			}
 			if err := add(TypeResync, b.Resync.ObservedAt, d, end-start); err != nil {
 				return nil, err
@@ -309,12 +314,15 @@ func (c *Client) nextID() string {
 	return c.instance + "-" + strconv.FormatUint(c.seq.Add(1), 10)
 }
 
-// identity is a watch set identity as the event's JSON object, its bytes as
-// the engine served them.
-func identity(s string) (json.RawMessage, error) {
-	raw := bytes.TrimSpace([]byte(s))
+// identity is an object's identity as the event's JSON object, its bytes as
+// the engine served them. An object without a resource type names nothing.
+func identity(o watcher.Object) (json.RawMessage, error) {
+	if o.ResourceType == "" {
+		return nil, fmt.Errorf("the object with identity %s has no resource type", truncate(o.IdentityJSON))
+	}
+	raw := bytes.TrimSpace([]byte(o.IdentityJSON))
 	if len(raw) == 0 || raw[0] != '{' || !json.Valid(raw) {
-		return nil, fmt.Errorf("identity %s is not a JSON object", truncate(s))
+		return nil, fmt.Errorf("identity %s is not a JSON object", truncate(o.IdentityJSON))
 	}
 	return raw, nil
 }

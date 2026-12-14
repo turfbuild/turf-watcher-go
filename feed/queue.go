@@ -18,18 +18,18 @@ type entry struct {
 	since time.Time
 }
 
-// queue holds the signals waiting to be sent, coalesced by identity, and the
+// queue holds the signals waiting to be sent, coalesced by object, and the
 // request for a resync that stands in for whatever it had to drop.
 //
 // add never blocks and never fails, because it runs on the input's event
 // handler: a handler that blocked would stall the input's whole event stream.
-// When the queue is full, a signal for an identity it does not already hold is
+// When the queue is full, a signal for an object it does not already hold is
 // dropped and a resync is asked for instead.
 type queue struct {
 	mu      sync.Mutex
 	max     int
-	pending map[string]*entry // by identity JSON
-	order   []string          // first-arrival order of pending's keys
+	pending map[watcher.Object]*entry
+	order   []watcher.Object // first-arrival order of pending's keys
 
 	// resync is the next resync's request: due when it has a reason. What was
 	// dropped is kept until an input has been told of it, whoever asks.
@@ -39,7 +39,7 @@ type queue struct {
 }
 
 func newQueue(max int) *queue {
-	return &queue{max: max, pending: map[string]*entry{}, wake: make(chan struct{}, 1)}
+	return &queue{max: max, pending: map[watcher.Object]*entry{}, wake: make(chan struct{}, 1)}
 }
 
 func (q *queue) poke() {
@@ -49,12 +49,12 @@ func (q *queue) poke() {
 	}
 }
 
-// add folds s into the pending signal for its identity, or queues it.
+// add folds s into the pending signal for its object, or queues it.
 func (q *queue) add(s watcher.Signal) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	e := entry{Signal: s, since: s.ObservedAt}
-	if p, ok := q.pending[s.IdentityJSON]; ok {
+	if p, ok := q.pending[s.Object]; ok {
 		*p = merge(*p, e)
 		q.poke()
 		return
@@ -64,12 +64,12 @@ func (q *queue) add(s watcher.Signal) {
 		q.requestLocked(Reason{Cause: Overflow})
 		return
 	}
-	q.pending[s.IdentityJSON] = &e
-	q.order = append(q.order, s.IdentityJSON)
+	q.pending[s.Object] = &e
+	q.order = append(q.order, s.Object)
 	q.poke()
 }
 
-// merge coalesces two signals for one identity: the union of their kinds and
+// merge coalesces two signals for one object: the union of their kinds and
 // managers, the resource version of the later one, and an echo only if both
 // were.
 func merge(a, b entry) entry {
@@ -121,19 +121,19 @@ func (q *queue) take(n int) []entry {
 		out = append(out, *q.pending[k])
 		delete(q.pending, k)
 	}
-	q.order = append([]string(nil), q.order[n:]...)
+	q.order = slices.Clone(q.order[n:])
 	return out
 }
 
 // putBack returns a batch that could not be sent, merging with whatever
-// arrived for the same identities meanwhile. The batch goes back to the
+// arrived for the same objects meanwhile. The batch goes back to the
 // front. What no longer fits is dropped for a resync, as in add.
 func (q *queue) putBack(batch []entry) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	var front []string
+	var front []watcher.Object
 	for _, e := range batch {
-		if p, ok := q.pending[e.IdentityJSON]; ok {
+		if p, ok := q.pending[e.Object]; ok {
 			*p = merge(e, *p)
 			continue
 		}
@@ -142,8 +142,8 @@ func (q *queue) putBack(batch []entry) {
 			q.requestLocked(Reason{Cause: Overflow})
 			continue
 		}
-		q.pending[e.IdentityJSON] = &e
-		front = append(front, e.IdentityJSON)
+		q.pending[e.Object] = &e
+		front = append(front, e.Object)
 	}
 	q.order = append(front, q.order...)
 }
@@ -180,7 +180,7 @@ func (q *queue) dropLocked() {
 	for _, e := range q.pending {
 		q.loseLocked(*e)
 	}
-	q.pending, q.order = map[string]*entry{}, nil
+	q.pending, q.order = map[watcher.Object]*entry{}, nil
 }
 
 // takeResync takes the request for a resync, if one is due. The caller puts it

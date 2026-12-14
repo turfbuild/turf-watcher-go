@@ -12,7 +12,8 @@ import (
 )
 
 // WatchSetSpec is one provider type's watch set as the admin endpoint and a
-// watch set file spell it. Built defaults to true.
+// watch set file spell it. Built defaults to true. An item without a
+// resource_type is served as an engine before Turf 1.7.1 would.
 type WatchSetSpec struct {
 	Provider string                  `json:"provider"`
 	Built    *bool                   `json:"built,omitempty"`
@@ -35,7 +36,8 @@ func (s *Server) Apply(spec WatchSetSpec) error {
 		if err := json.Compact(&b, id); err != nil {
 			return err
 		}
-		items = append(items, watcher.WatchItem{IdentityJSON: b.String(), Types: it.Types, ResourceVersion: it.ResourceVersion})
+		items = append(items, watcher.WatchItem{Object: watcher.Object{ResourceType: it.ResourceType, IdentityJSON: b.String()},
+			ResourceVersion: it.ResourceVersion})
 	}
 	s.SetItems(spec.Provider, built, items)
 	return nil

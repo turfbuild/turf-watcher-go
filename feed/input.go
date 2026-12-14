@@ -22,8 +22,8 @@ import (
 // the first before any Apply.
 type Input interface {
 	// Apply follows set from now on, in place of any set before it. The feed
-	// calls it with a built set, and only when the identities, or the types
-	// that hold them, are not the ones last applied. It may do I/O, but what
+	// calls it with a built set, and only when its objects are not the ones
+	// last applied. It may do I/O, but what
 	// it starts must not hold it up: ctx lasts until Run ends, so a goroutine
 	// may live on it.
 	//
@@ -40,11 +40,11 @@ type Input interface {
 	// report. It is only called between an Apply and a Stop.
 	//
 	// With post true, items go out as a resync, even when there are none:
-	// each is an identity at its version, absent, or uncovered. With post
+	// each is an object at its version, absent, or uncovered. With post
 	// false nothing goes out: the input has recovered, or is on its way, by
 	// signals alone.
 	//
-	// An identity reported uncovered stays so at the engine until a later
+	// An object reported uncovered stays so at the engine until a later
 	// item or signal for it says otherwise. One that can be seen again has to
 	// be reported again, since leaving it out says nothing.
 	//
@@ -59,7 +59,8 @@ type Input interface {
 	Resync(ctx context.Context, req ResyncRequest) (items []watcher.ResyncItem, post bool)
 
 	// Watching says whether the input is covering its watch set, or why not.
-	// The feed sends heartbeats only while it answers nil. A heartbeat is a
+	// The feed sends heartbeats only while it answers nil, and not before the
+	// engine has answered with a watch set. A heartbeat is a
 	// claim: the engine reads the objects of a live source less often, since
 	// the watcher would have seen a change. So an input that has lost sight of
 	// part of its set either reports those items uncovered or answers an
@@ -75,7 +76,7 @@ type Input interface {
 // Sink is what an input reports to. Neither method blocks or calls the input,
 // so both are safe from an event handler that holds the input's own lock.
 type Sink interface {
-	// Signal queues a signal. Its identity is the watch set's, verbatim. A
+	// Signal queues a signal. Its object is the watch set's, verbatim. A
 	// zero ObservedAt becomes now.
 	Signal(watcher.Signal)
 	// RequestResync asks for a resync, once the signals queued before it are

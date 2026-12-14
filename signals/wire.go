@@ -42,6 +42,7 @@ type Event struct {
 // SignalData is build.turf.signal's data.
 type SignalData struct {
 	Provider        string          `json:"provider"`
+	ResourceType    string          `json:"resource_type"`
 	Identity        json.RawMessage `json:"identity"`
 	Kinds           []string        `json:"kinds"`
 	ResourceVersion string          `json:"resource_version,omitempty"`
@@ -58,6 +59,7 @@ type ResyncData struct {
 // ResyncItemData is one resync item: present with its resource version,
 // absent, or uncovered with a reason.
 type ResyncItemData struct {
+	ResourceType    string          `json:"resource_type"`
 	Identity        json.RawMessage `json:"identity"`
 	ResourceVersion string          `json:"resource_version,omitempty"`
 	Absent          bool            `json:"absent,omitempty"`
@@ -120,11 +122,11 @@ type WatchSetJSON struct {
 	Capped   bool            `json:"capped,omitempty"`
 }
 
-// WatchItemJSON is one watch set item: the identity as a JSON object, and the
-// resource types that hold it, from an engine that sends them.
+// WatchItemJSON is one watch set item: the resource type, and the identity as
+// a JSON object. An engine before Turf 1.7.1 sends no resource type.
 type WatchItemJSON struct {
+	ResourceType    string          `json:"resource_type,omitempty"`
 	Identity        json.RawMessage `json:"identity"`
-	Types           []string        `json:"types,omitempty"`
 	ResourceVersion string          `json:"resource_version,omitempty"`
 }
 

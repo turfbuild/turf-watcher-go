@@ -4,7 +4,9 @@ This is the HTTP contract between a watcher and the Turf engine.
 [Turf watcher for Kubernetes](https://github.com/turfbuild/turf-watcher-kubernetes) is one
 client of it; anything that can make these two requests can be another.
 
-The engine serves the protocol on its ingress, from Turf 1.6. What belongs in front of it is under
+The engine serves the protocol on its ingress. This is the protocol of Turf 1.7.1 and later.
+Turf 1.6 and 1.7.0 serve an earlier form of it, in which an object is named by its identity
+alone; see [Versions](#versions). What belongs in front of it is under
 [Authentication](#authentication).
 
 ## The model
@@ -27,6 +29,28 @@ The engine serves the protocol on its ingress, from Turf 1.6. What belongs in fr
 
 A source's name is lower-case letters, digits and `-`, at most 36 characters, starting and
 ending with a letter or digit.
+
+## Objects
+
+`resource_type` and `identity` together name one object, in the watch set, in a signal and in
+a resync item. Both are always present.
+
+- **`resource_type`** is the Terraform resource type that manages the object, such as
+  `aws_s3_bucket_versioning`.
+- **`identity`** is the resource identity the provider recorded, as a JSON object. Its
+  attributes are the provider's own, and a value may be null.
+
+Neither is enough alone. A bucket and its versioning have the same identity, and so do an ECS
+cluster and an SSM parameter that share a name:
+
+```json
+{ "resource_type": "aws_ecs_cluster",   "identity": { "account_id": "111122223333", "name": "web", "region": "us-east-1" } }
+{ "resource_type": "aws_ssm_parameter", "identity": { "account_id": "111122223333", "name": "web", "region": "us-east-1" } }
+```
+
+A watcher takes both from the watch set and sends both back exactly as given. The engine
+matches on the type and on the identity's attributes and values, so a rebuilt identity that
+differs in any value, or that adds or drops a key, does not match.
 
 ## Paths
 
@@ -73,24 +97,20 @@ Answer:
   "provider": "registry.opentofu.org/hashicorp/kubernetes",
   "built": true,
   "items": [
-    { "identity": { "api_version": "apps/v1", "kind": "Deployment", "name": "checkout", "namespace": "shop" },
+    { "resource_type": "kubernetes_deployment_v1",
+      "identity": { "api_version": "apps/v1", "kind": "Deployment", "name": "checkout", "namespace": "shop" },
       "resource_version": "8812345" }
   ]
 }
 ```
 
-- **`items`** are the identities to watch: every object that a bound workspace manages through
-  this provider type. There are no types, regions, namespaces or selectors; a watcher
-  derives what to watch from the identities.
-- **`identity`** is the resource identity the provider recorded, as a JSON object. A watcher
-  sends it back exactly as given. The engine matches on its attributes and values, so a
-  rebuilt identity that differs in any value, or that adds or drops a key, does not match.
-- **`resource_version`** is the last version the engine was told, when it has one.
-- **`types`** are the Terraform resource types that hold the identity in the workspaces that
-  manage it, sorted, such as `["aws_s3_bucket", "aws_s3_bucket_versioning"]`. It is a list
-  because several resources can share one identity. A watcher uses it where an identity does
-  not say what the object is; on a platform whose identities do, as on Kubernetes, it has no
-  need of it. It is absent from engines that predate it. Signals do not name types.
+- **`items`** are the objects to watch: every one that a bound workspace manages through this
+  provider type, one item for each resource type and identity, sorted by identity and then by
+  type. There are no regions, namespaces or selectors; a watcher derives what to watch from
+  the objects.
+- **`resource_type`** and **`identity`** name the [object](#objects).
+- **`resource_version`** is the last version the engine was told for this object, when it has
+  one. Two types that share an identity each have their own.
 - **`built: false`** means a workspace's table is not ready. Ask again shortly; the items
   given may be incomplete.
 - **`timed_out: true`** means the ceiling passed with no change.
@@ -98,12 +118,11 @@ Answer:
   before asking again.
 - **The version is the source's,** not the type's. It can move without these items changing.
 
-An identity's attributes are the provider's own, and a value may be null.
-
 For `hashicorp/kubernetes`, an identity has `api_version`, `kind` and `name`, and
 `namespace` for a namespaced object. `kubernetes_manifest` records `namespace: ""` for a
-cluster-scoped object where the typed resources record no namespace at all, so one object
-can appear as two items. Each is answered under its own identity.
+cluster-scoped object where the typed resources record no namespace at all. One cluster object
+can be several items: held as `kubernetes_deployment` in one workspace and as
+`kubernetes_deployment_v1` in another, for example. Each is answered under its own name.
 
 ## Posting
 
@@ -135,6 +154,7 @@ One object may have changed.
   "id": "5f2c9a-41", "time": "2026-11-22T19:04:11Z",
   "data": {
     "provider": "registry.opentofu.org/hashicorp/kubernetes",
+    "resource_type": "kubernetes_deployment_v1",
     "identity": { "api_version": "apps/v1", "kind": "Deployment", "name": "checkout", "namespace": "shop" },
     "kinds": ["spec"],
     "resource_version": "8812346",
@@ -143,6 +163,9 @@ One object may have changed.
 }
 ```
 
+- **`resource_type`** and **`identity`** name the [object](#objects), as the watch set gave
+  them. A signal is about that object alone. A change that moves several, such as the deletion
+  of a bucket whose versioning is also managed, is a signal for each.
 - **`kinds`** say what moved: `created`, `deleted`, `spec`, `metadata`, `data`, `moved`. A
   deletion is a signal whose kinds are `["deleted"]`. The list is empty when the watcher
   knows only that the object was written.
@@ -168,18 +191,21 @@ left out says nothing about its object.
   "data": {
     "provider": "registry.opentofu.org/hashicorp/kubernetes",
     "items": [
-      { "identity": { "api_version": "apps/v1", "kind": "Deployment", "name": "checkout", "namespace": "shop" },
+      { "resource_type": "kubernetes_deployment_v1",
+        "identity": { "api_version": "apps/v1", "kind": "Deployment", "name": "checkout", "namespace": "shop" },
         "resource_version": "8812346" },
-      { "identity": { "api_version": "v1", "kind": "ConfigMap", "name": "flags", "namespace": "shop" },
+      { "resource_type": "kubernetes_config_map_v1",
+        "identity": { "api_version": "v1", "kind": "ConfigMap", "name": "flags", "namespace": "shop" },
         "absent": true },
-      { "identity": { "api_version": "example.com/v1", "kind": "Widget", "name": "w1", "namespace": "shop" },
+      { "resource_type": "kubernetes_manifest",
+        "identity": { "api_version": "example.com/v1", "kind": "Widget", "name": "w1", "namespace": "shop" },
         "uncovered": true, "reason": "forbidden" }
     ]
   }
 }
 ```
 
-Each item is one of:
+Each item names its [object](#objects) and is one of:
 
 - a `resource_version`: the object exists at that version
 - `absent: true`: the object does not exist
@@ -235,8 +261,9 @@ A larger resync is sent as several posts.
 - **`events.unbound`** counts events for a type no workspace has bound to this source. This
   is normal until a workspace binds it.
 - **`signals.accepted`** were for an object some workspace manages. **`signals.unknown`**
-  were for an object none does: the watch set moved, or the identity was not sent back as
-  given. **`signals.marked`** is how many resources were queued for a confirming read.
+  were for an object none does: the watch set moved, or the type and identity were not sent
+  back as given. **`signals.invalid`** name no resource type, have an identity that is not a
+  JSON object, or are for a provider type the source does not cover. **`signals.marked`** is how many resources were queued for a confirming read.
 - **`signals.building: true`** means a workspace was not ready and took nothing. Send again
   after the watch set moves.
 - **`resync.moved`** and **`resync.deleted`** are what the resync showed had changed.
@@ -268,7 +295,21 @@ of Turf watcher for Kubernetes is one that verifies a Kubernetes service account
 A workspace sweeps the resources of a live source less often, because the source is
 watching them. A watcher that heartbeats is making three promises:
 
-1. It watches every identity in the watch set, and follows the watch set as it changes.
+1. It watches every object in the watch set, and follows the watch set as it changes.
 2. It makes good anything that may have lost events, by a resync or by reading its log
    again, and reports what it cannot see as uncovered.
 3. It heartbeats only while it is running and watching.
+
+## Versions
+
+In Turf 1.6 and 1.7.0 a watch set item, a signal and a resync item have no `resource_type`.
+The two forms do not mix:
+
+- **A watcher of this protocol with an older engine** finds watch set items that name no
+  resource type. It sends no heartbeat, since it watches nothing, and says that it needs
+  Turf 1.7.1 or later.
+- **An older watcher with Turf 1.7.1 or later** has its signals and resync items counted as
+  invalid. Its heartbeats are still taken, so drift is found only by the slower sweep of a live
+  source. Upgrade the watcher along with the engine.
+
+Both sides ignore fields they do not know.

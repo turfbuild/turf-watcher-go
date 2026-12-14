@@ -45,6 +45,27 @@ var ErrNotRegistered = errors.New("the drift source is not registered at the eng
 // of it: the watcher's token was missing, expired or refused.
 var ErrUnauthorized = errors.New("the engine refused the watcher's credentials")
 
+// ErrEngineTooOld is a watch set whose items name no resource type: the engine
+// predates this protocol, and would not tell apart two objects that share an
+// identity.
+var ErrEngineTooOld = errors.New("the engine's watch set names no resource types: this watcher needs Turf 1.7.1 or later")
+
+// Object names one managed object: the Terraform resource type that holds it
+// and its resource identity. Neither is enough alone. Several resources can
+// share an identity (a bucket and its settings), and two unrelated ones can
+// have equal identities (a cluster and a parameter of the same name).
+//
+// It is the engine's name for the object. A watcher sends it back in every
+// signal and resync item exactly as it was given, and may use it as a map key.
+type Object struct {
+	// ResourceType is the Terraform resource type, such as aws_s3_bucket.
+	ResourceType string
+	// IdentityJSON is the identity's JSON object exactly as the engine sent
+	// it. A watcher never rebuilds it from the live object, so the engine's
+	// exact match holds.
+	IdentityJSON string
+}
+
 // WatchSet is the engine's list of what one provider type's workspaces manage
 // through this drift source, versioned so the watcher can long-poll for the
 // next one.
@@ -69,18 +90,10 @@ type WatchSet struct {
 	Capped bool
 }
 
-// WatchItem is one managed object's resource identity, as the engine serves
-// it. IdentityJSON is the JSON object exactly as the engine sent it: the
-// watcher echoes it in every signal and resync item and never rebuilds it
-// from the live object, so the engine's exact match holds.
+// WatchItem is one managed object, as the engine serves it. A set has one item
+// for each resource type and identity.
 type WatchItem struct {
-	IdentityJSON string
-	// Types are the Terraform resource types that hold the identity in the
-	// workspaces that manage it, sorted: several resources can share one
-	// identity, such as a bucket and its settings. They help a watcher on a
-	// platform whose identities do not say what the object is. Empty from an
-	// engine that predates them. A signal does not name them.
-	Types []string
+	Object
 	// ResourceVersion is the last resource version reported for the object,
 	// or empty. A watcher that resyncs with every object's version need not
 	// use it, since the engine compares. One that replays a log may use it to
@@ -94,7 +107,7 @@ type ChangeKind string
 const (
 	// Deleted: the object is gone.
 	Deleted ChangeKind = "deleted"
-	// Created: an identity the watcher had seen absent now exists.
+	// Created: an object the watcher had seen absent now exists.
 	Created ChangeKind = "created"
 	// Spec: the object's desired state moved (on Kubernetes, its generation).
 	Spec ChangeKind = "spec"
@@ -108,8 +121,8 @@ const (
 
 // Signal is one watched object that moved. Metadata only.
 type Signal struct {
-	// IdentityJSON is the watch set's identity, verbatim.
-	IdentityJSON string
+	// Object is the watch set's, verbatim.
+	Object
 	// Kinds is the union of what moved over the coalescing window, sorted.
 	// Empty when the watcher knows that the object was written but not what
 	// moved.
@@ -130,13 +143,13 @@ type Signal struct {
 	ObservedAt time.Time
 }
 
-// ResyncItem is one watch set identity as the watcher sees it at resync time.
+// ResyncItem is one watch set object as the watcher sees it at resync time.
 type ResyncItem struct {
-	IdentityJSON    string
+	Object
 	ResourceVersion string
 	// Absent: the object does not exist, or nothing of its kind can.
 	Absent bool
-	// Uncovered: the watcher cannot see this identity right now (it is
+	// Uncovered: the watcher cannot see this object right now (it is
 	// forbidden to, it has not caught up, or the identity does not parse).
 	// Neither present nor absent; the engine counts it and reads nothing on
 	// its account. It stays so for the drift source until a later item or
@@ -149,7 +162,7 @@ type ResyncItem struct {
 // Resync is the watch set as the watcher saw it at ObservedAt. A watcher that
 // can ask its platform for every object's version reports the whole set. One
 // that replays a log instead sends the signals again, and reports here only
-// what it cannot see: an identity left out says nothing about its object. An
+// what it cannot see: an object left out says nothing about its object. An
 // empty resync is still sent: it is the watcher's word that it looked again.
 type Resync struct {
 	Items      []ResyncItem
@@ -204,8 +217,9 @@ type EventCounts struct {
 // SignalCounts is the engine's account of the signals.
 type SignalCounts struct {
 	// Accepted: some workspace manages the object. Unknown: none does, which
-	// is normal for a moment after a watch set change. Invalid: the identity
-	// does not parse, or the provider type is not one the source covers.
+	// is normal for a moment after a watch set change. Invalid: the signal
+	// names no resource type, its identity does not parse, or the provider
+	// type is not one the source covers.
 	Accepted, Unknown, Invalid int
 	// Marked and Overflowed are summed over the workspaces that took a
 	// signal.

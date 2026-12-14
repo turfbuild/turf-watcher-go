@@ -102,8 +102,8 @@ func (c *contract) requests() []ResyncRequest {
 type listInput struct {
 	contract
 	objMu   sync.Mutex
-	objects map[string]string // identity to version
-	denied  map[string]bool   // identities it may not read
+	objects map[watcher.Object]string // to its version
+	denied  map[watcher.Object]bool   // what it may not read
 }
 
 var _ Input = (*listInput)(nil)
@@ -121,39 +121,40 @@ func (in *listInput) Resync(_ context.Context, req ResyncRequest) ([]watcher.Res
 	defer in.objMu.Unlock()
 	var items []watcher.ResyncItem
 	for _, it := range in.set.Items {
-		if in.denied[it.IdentityJSON] {
-			items = append(items, watcher.ResyncItem{IdentityJSON: it.IdentityJSON, Uncovered: true, Reason: "denied"})
+		if in.denied[it.Object] {
+			items = append(items, watcher.ResyncItem{Object: it.Object, Uncovered: true, Reason: "denied"})
 			continue
 		}
-		rv, ok := in.objects[it.IdentityJSON]
-		items = append(items, watcher.ResyncItem{IdentityJSON: it.IdentityJSON, ResourceVersion: rv, Absent: !ok})
+		rv, ok := in.objects[it.Object]
+		items = append(items, watcher.ResyncItem{Object: it.Object, ResourceVersion: rv, Absent: !ok})
 	}
 	return items, true
 }
 
 // move changes an object and signals it.
-func (in *listInput) move(id, rv string) {
+func (in *listInput) move(o watcher.Object, rv string) {
 	in.objMu.Lock()
-	in.objects[id] = rv
+	in.objects[o] = rv
 	in.objMu.Unlock()
-	in.sink.Signal(watcher.Signal{IdentityJSON: id, ResourceVersion: rv, Kinds: []watcher.ChangeKind{watcher.Spec}, Managers: []string{"someone"}})
+	in.sink.Signal(watcher.Signal{Object: o, ResourceVersion: rv, Kinds: []watcher.ChangeKind{watcher.Spec}, Managers: []string{"someone"}})
 }
 
 // change is one entry of a tailInput's log.
 type change struct {
-	id, rv string
-	at     time.Time
-	echo   bool
+	id   watcher.Object
+	rv   string
+	at   time.Time
+	echo bool
 }
 
 // tailInput follows a log of changes, as a watcher over a cloud's audit log
 // does. It cannot ask for a version, so on a resync it reads the log again
-// from the loss, and reports only the identities in uncovered.
+// from the loss, and reports only the objects in uncovered.
 type tailInput struct {
 	contract
 	logMu     sync.Mutex
 	log       []change
-	uncovered []string
+	uncovered []watcher.Object
 }
 
 var _ Input = (*tailInput)(nil)
@@ -178,13 +179,13 @@ func (in *tailInput) Resync(_ context.Context, req ResyncRequest) ([]watcher.Res
 	}
 	var items []watcher.ResyncItem
 	for _, id := range in.uncovered {
-		items = append(items, watcher.ResyncItem{IdentityJSON: id, Uncovered: true, Reason: "denied"})
+		items = append(items, watcher.ResyncItem{Object: id, Uncovered: true, Reason: "denied"})
 	}
 	return items, len(items) > 0
 }
 
 func (in *tailInput) signal(c change) {
-	in.sink.Signal(watcher.Signal{IdentityJSON: c.id, ResourceVersion: c.rv, Echo: c.echo, ObservedAt: c.at})
+	in.sink.Signal(watcher.Signal{Object: c.id, ResourceVersion: c.rv, Echo: c.echo, ObservedAt: c.at})
 }
 
 // write appends to the log and reads the entry.

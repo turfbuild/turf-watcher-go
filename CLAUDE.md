@@ -40,8 +40,11 @@ A single test: `go test ./feed -run TestOutageReplays -count=1`.
 - **`Apply`, `Stop` and `Resync` never overlap.** `inputMu` sees to it.
 - **A dropped signal is always counted** in the next `ResyncRequest`, with the earliest time
   merged into it.
-- **A heartbeat is a claim of coverage.** It goes out only while `Input.Watching` is nil.
-- **Identities go back byte for byte.** Never rebuild one.
+- **A heartbeat is a claim of coverage.** It goes out only while `Input.Watching` is nil, and
+  never before the engine has answered with a watch set: one too old for the protocol takes
+  heartbeats too.
+- **A resource type and an identity name an object** (`watcher.Object`). Key by both. They go
+  back byte for byte; never rebuild one.
 - **No content in a signal or a log line.** Metadata only.
 - **Metric names and flag names are an interface.** Deployments depend on them.
 - **Workflows** pin every action to a full commit SHA with a `# vX.Y.Z` comment.

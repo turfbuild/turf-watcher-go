@@ -8,7 +8,7 @@ complete watcher.
 
 The library imports no platform's SDK. Its one direct dependency is the Prometheus client.
 
-> A watcher needs a Turf engine that serves the drift signals protocol: Turf 1.6 or later.
+> A watcher needs a Turf engine that serves this version of the drift signals protocol: Turf 1.7.1 or later.
 
 ## Packages
 
@@ -41,8 +41,8 @@ type Input interface {
 }
 ```
 
-When an object moves, the input calls `Signal` on the feed. An identity goes back exactly as
-the watch set gave it.
+When an object moves, the input calls `Signal` on the feed. A resource type and an identity
+name the object, and go back exactly as the watch set gave them.
 
 How `Resync` recovers depends on the platform:
 

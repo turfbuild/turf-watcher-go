@@ -23,7 +23,7 @@ type files struct {
 	sink feed.Sink
 
 	mu   sync.Mutex
-	seen map[string]string // identity to the version last seen; "" is absent
+	seen map[watcher.Object]string // the version last seen; "" is absent
 	stop context.CancelFunc
 }
 
@@ -34,9 +34,9 @@ func (f *files) Apply(ctx context.Context, set watcher.WatchSet, why feed.Reason
 		f.stop()
 	}
 	ctx, f.stop = context.WithCancel(ctx)
-	seen := map[string]string{}
+	seen := map[watcher.Object]string{}
 	for _, it := range set.Items {
-		seen[it.IdentityJSON] = version(it.IdentityJSON)
+		seen[it.Object] = version(it.Object)
 	}
 	f.mu.Lock()
 	f.seen = seen
@@ -49,10 +49,10 @@ func (f *files) poll(ctx context.Context) {
 	for ctx.Err() == nil {
 		time.Sleep(10 * time.Millisecond)
 		f.mu.Lock()
-		for id, was := range f.seen {
-			if now := version(id); now != was && ctx.Err() == nil {
-				f.seen[id] = now
-				f.sink.Signal(watcher.Signal{IdentityJSON: id, ResourceVersion: now, Kinds: []watcher.ChangeKind{watcher.Data}})
+		for o, was := range f.seen {
+			if now := version(o); now != was && ctx.Err() == nil {
+				f.seen[o] = now
+				f.sink.Signal(watcher.Signal{Object: o, ResourceVersion: now, Kinds: []watcher.ChangeKind{watcher.Data}})
 			}
 		}
 		f.mu.Unlock()
@@ -67,8 +67,8 @@ func (f *files) Resync(context.Context, feed.ResyncRequest) ([]watcher.ResyncIte
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var items []watcher.ResyncItem
-	for id, v := range f.seen {
-		items = append(items, watcher.ResyncItem{IdentityJSON: id, ResourceVersion: v, Absent: v == ""})
+	for o, v := range f.seen {
+		items = append(items, watcher.ResyncItem{Object: o, ResourceVersion: v, Absent: v == ""})
 	}
 	return items, true
 }
@@ -76,9 +76,9 @@ func (f *files) Resync(context.Context, feed.ResyncRequest) ([]watcher.ResyncIte
 func (f *files) Watching() error { return nil }
 func (f *files) Ready() error    { return nil }
 
-func version(identity string) string {
+func version(o watcher.Object) string {
 	var id struct{ Path string }
-	if json.Unmarshal([]byte(identity), &id) != nil {
+	if json.Unmarshal([]byte(o.IdentityJSON), &id) != nil {
 		return ""
 	}
 	fi, err := os.Stat(id.Path)
@@ -93,11 +93,11 @@ func ExampleInput() {
 	dir, _ := os.MkdirTemp("", "example")
 	defer func() { _ = os.RemoveAll(dir) }()
 	path := filepath.Join(dir, "motd")
-	identity := fmt.Sprintf(`{"path":%q}`, path)
+	file := watcher.Object{ResourceType: "local_file", IdentityJSON: fmt.Sprintf(`{"path":%q}`, path)}
 
 	// The engine, in memory. It asks for one file.
 	engine := signalstest.New("my-host", false)
-	engine.SetWatchSet("hashicorp/local", identity)
+	engine.SetWatchSet("hashicorp/local", file)
 	server := httptest.NewServer(engine)
 	defer server.Close()
 
@@ -119,7 +119,7 @@ func ExampleInput() {
 
 	_ = os.WriteFile(path, []byte("hello"), 0o600)
 	engine.Await(5*time.Second, func() bool { return len(engine.Signals()) > 0 })
-	fmt.Println("the signal is for the file:", engine.Signals()[0].IdentityJSON == identity)
+	fmt.Println("the signal is for the file:", engine.Signals()[0].Object == file)
 	cancel()
 	<-done
 
