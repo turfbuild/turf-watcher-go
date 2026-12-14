@@ -146,6 +146,9 @@ type Signal struct {
 // ResyncItem is one watch set object as the watcher sees it at resync time.
 type ResyncItem struct {
 	Object
+	// ResourceVersion is the version seen. Empty on an item that is neither
+	// absent nor uncovered, it says that the watcher sees the object and not at
+	// which version.
 	ResourceVersion string
 	// Absent: the object does not exist, or nothing of its kind can.
 	Absent bool
@@ -164,6 +167,7 @@ type ResyncItem struct {
 // that replays a log instead sends the signals again, and reports here only
 // what it cannot see: an object left out says nothing about its object. An
 // empty resync is still sent: it is the watcher's word that it looked again.
+// The first after a start reports the whole set either way.
 type Resync struct {
 	Items      []ResyncItem
 	ObservedAt time.Time

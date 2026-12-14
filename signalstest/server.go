@@ -466,8 +466,9 @@ func (s *Server) typeLocked(provider string) (string, bool) {
 
 func (st *set) holds(o watcher.Object) bool { return st.index[canonical(o)] }
 
-// objectLocked reads the object a signal or a resync item names. One without a
-// resource type is a watcher older than the engine, or broken.
+// objectLocked reads the object a signal or a resync item names. The engine
+// takes one without a resource type, from an older watcher, as every object
+// with the identity. A watcher under test is not one, so here it is a breach.
 func (s *Server) objectLocked(what, typ string, identity json.RawMessage) (watcher.Object, bool) {
 	id, ok := identityString(identity)
 	if !ok {

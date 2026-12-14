@@ -33,14 +33,14 @@ ending with a letter or digit.
 ## Objects
 
 `resource_type` and `identity` together name one object, in the watch set, in a signal and in
-a resync item. Both are always present.
+a resync item.
 
 - **`resource_type`** is the Terraform resource type that manages the object, such as
   `aws_s3_bucket_versioning`.
 - **`identity`** is the resource identity the provider recorded, as a JSON object. Its
   attributes are the provider's own, and a value may be null.
 
-Neither is enough alone. A bucket and its versioning have the same identity, and so do an ECS
+Both are needed. A bucket and its versioning have the same identity, and so do an ECS
 cluster and an SSM parameter that share a name:
 
 ```json
@@ -207,7 +207,9 @@ left out says nothing about its object.
 
 Each item names its [object](#objects) and is one of:
 
-- a `resource_version`: the object exists at that version
+- a `resource_version`: the object exists at that version. One that differs from the last the
+  engine was told marks the object for a read; the first one it is told does not
+- nothing more: the watcher sees the object and does not know its version. This marks nothing
 - `absent: true`: the object does not exist
 - `uncovered: true` with a `reason`: the watcher cannot see it (no permission, a watch that
   never synced). An object the watcher cannot see is never reported absent. A kind the
@@ -215,8 +217,12 @@ Each item names its [object](#objects) and is one of:
   absent.
 
 An item marked uncovered stays so for that source until a later item or signal for it from
-the same source says otherwise. An item left out says nothing, so a watcher that can see the
-object again sends an item for it, or a signal.
+the same source says otherwise. Until then the engine reads the object as often as one that
+nothing watches. An item left out says nothing, so a watcher that can see the object again sends
+an item for it, or a signal.
+
+A watcher that starts does not know what was said under its source's name before, so its first
+resync lists every object, the ones it sees included.
 
 ### `build.turf.heartbeat`
 
@@ -303,13 +309,13 @@ watching them. A watcher that heartbeats is making three promises:
 ## Versions
 
 In Turf 1.6 and 1.7.0 a watch set item, a signal and a resync item have no `resource_type`.
-The two forms do not mix:
+The two forms meet in two ways:
 
 - **A watcher of this protocol with an older engine** finds watch set items that name no
   resource type. It sends no heartbeat, since it watches nothing, and says that it needs
   Turf 1.7.1 or later.
-- **An older watcher with Turf 1.7.1 or later** has its signals and resync items counted as
-  invalid. Its heartbeats are still taken, so drift is found only by the slower sweep of a live
-  source. Upgrade the watcher along with the engine.
+- **An older watcher with Turf 1.7.1 or later** goes on working as it did. The engine reads a
+  signal or an item with no `resource_type` as one for every object with that identity. A watcher
+  written against this document always sends the type.
 
 Both sides ignore fields they do not know.

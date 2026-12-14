@@ -46,7 +46,9 @@ type Input interface {
 	//
 	// An object reported uncovered stays so at the engine until a later
 	// item or signal for it says otherwise. One that can be seen again has to
-	// be reported again, since leaving it out says nothing.
+	// be reported again, since leaving it out says nothing. The engine may also
+	// hold what a watcher that ran before this one said, so when req has the
+	// cause Startup the report lists every object, those in sight included.
 	//
 	// A signal handed over before this call was delivered, is still with the
 	// feed, or is counted in req. Delivery waits for the call, so an input
