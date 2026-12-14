@@ -47,7 +47,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}, []string{"provider", "source"}),
 		items: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "turf_watcher_watch_set_items",
-			Help: "Identities in the watch set last applied.",
+			Help: "Objects in the watch set last applied.",
 		}, []string{"provider", "source"}),
 	}
 	if reg != nil {
