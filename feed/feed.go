@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -337,7 +338,7 @@ func (f *Feed) apply(ctx context.Context, ws watcher.WatchSet) {
 	defer f.inputMu.Unlock()
 	f.mu.Lock()
 	first := !f.haveSet
-	same := !first && sameIdentities(f.items, ws.Items)
+	same := !first && sameItems(f.items, ws.Items)
 	var held []entry
 	if first || ws.Version != f.version {
 		held, f.held = f.held, nil
@@ -358,7 +359,7 @@ func (f *Feed) apply(ctx context.Context, ws watcher.WatchSet) {
 		// The version moved for something this provider type does not see
 		// (the version is the source's, not the type's): nothing to watch
 		// differently, so no resync either.
-		f.log.Debug("watch set version moved with the same identities", "version", ws.Version)
+		f.log.Debug("watch set version moved with the same items", "version", ws.Version)
 		return
 	}
 	why := Reason{Cause: WatchSet, Detail: fmt.Sprintf("version %d", ws.Version)}
@@ -703,15 +704,16 @@ func (f *Feed) Stats() Stats {
 	return Stats{Version: f.version, Items: len(f.items), Held: len(f.held)}
 }
 
-// sameIdentities says whether two watch sets name the same identities in the
-// same order (the engine sorts them). Resource versions are not compared:
-// they are the engine's last-seen values and move without the set moving.
-func sameIdentities(a, b []watcher.WatchItem) bool {
+// sameItems says whether two watch sets name the same identities, held by the
+// same resource types, in the same order (the engine sorts both). Resource
+// versions are not compared: they are the engine's last-seen values and move
+// without the set moving.
+func sameItems(a, b []watcher.WatchItem) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].IdentityJSON != b[i].IdentityJSON {
+		if a[i].IdentityJSON != b[i].IdentityJSON || !slices.Equal(a[i].Types, b[i].Types) {
 			return false
 		}
 	}

@@ -22,9 +22,10 @@ import (
 // the first before any Apply.
 type Input interface {
 	// Apply follows set from now on, in place of any set before it. The feed
-	// calls it with a built set, and only when the identities are not the
-	// ones last applied. It may do I/O, but what it starts must not hold it
-	// up: ctx lasts until Run ends, so a goroutine may live on it.
+	// calls it with a built set, and only when the identities, or the types
+	// that hold them, are not the ones last applied. It may do I/O, but what
+	// it starts must not hold it up: ctx lasts until Run ends, so a goroutine
+	// may live on it.
 	//
 	// Once the input can report on the set, it calls Sink.RequestResync(why),
 	// from here or later. Without that call the engine hears nothing until
@@ -42,6 +43,10 @@ type Input interface {
 	// each is an identity at its version, absent, or uncovered. With post
 	// false nothing goes out: the input has recovered, or is on its way, by
 	// signals alone.
+	//
+	// An identity reported uncovered stays so at the engine until a later
+	// item or signal for it says otherwise. One that can be seen again has to
+	// be reported again, since leaving it out says nothing.
 	//
 	// A signal handed over before this call was delivered, is still with the
 	// feed, or is counted in req. Delivery waits for the call, so an input

@@ -103,6 +103,7 @@ type listInput struct {
 	contract
 	objMu   sync.Mutex
 	objects map[string]string // identity to version
+	denied  map[string]bool   // identities it may not read
 }
 
 var _ Input = (*listInput)(nil)
@@ -120,6 +121,10 @@ func (in *listInput) Resync(_ context.Context, req ResyncRequest) ([]watcher.Res
 	defer in.objMu.Unlock()
 	var items []watcher.ResyncItem
 	for _, it := range in.set.Items {
+		if in.denied[it.IdentityJSON] {
+			items = append(items, watcher.ResyncItem{IdentityJSON: it.IdentityJSON, Uncovered: true, Reason: "denied"})
+			continue
+		}
 		rv, ok := in.objects[it.IdentityJSON]
 		items = append(items, watcher.ResyncItem{IdentityJSON: it.IdentityJSON, ResourceVersion: rv, Absent: !ok})
 	}

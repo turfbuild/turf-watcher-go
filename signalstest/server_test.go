@@ -23,7 +23,7 @@ func TestAdmin(t *testing.T) {
 	defer srv.Close()
 
 	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/admin/watch-set", strings.NewReader(
-		`{"provider":"hashicorp/kubernetes","items":[{"identity":{"api_version":"v1","kind":"ConfigMap","name":"c","namespace":"n"}}]}`))
+		`{"provider":"hashicorp/kubernetes","items":[{"identity":{"api_version":"v1","kind":"ConfigMap","name":"c","namespace":"n"},"types":["kubernetes_config_map_v1"]}]}`))
 	res, err := http.DefaultClient.Do(req)
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("PUT watch-set: %v %v", res, err)
@@ -35,7 +35,8 @@ func TestAdmin(t *testing.T) {
 	}
 	var ws signals.WatchSetJSON
 	_ = json.NewDecoder(res.Body).Decode(&ws)
-	if ws.Provider != "registry.opentofu.org/hashicorp/kubernetes" || len(ws.Items) != 1 || !ws.Built {
+	if ws.Provider != "registry.opentofu.org/hashicorp/kubernetes" || len(ws.Items) != 1 || !ws.Built ||
+		len(ws.Items[0].Types) != 1 || ws.Items[0].Types[0] != "kubernetes_config_map_v1" {
 		t.Errorf("watch set = %+v", ws)
 	}
 	body := `[{"specversion":"1.0","type":"build.turf.heartbeat","source":"prod-east","id":"a1","data":{"provider":"hashicorp/kubernetes"}}]`

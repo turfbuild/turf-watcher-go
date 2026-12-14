@@ -455,6 +455,51 @@ func TestIdenticalWatchSetSkipsResync(t *testing.T) {
 	}
 }
 
+// A change of the resource types alone reaches the input: what it watches for
+// an identity may depend on them.
+func TestChangedTypesAreApplied(t *testing.T) {
+	h, in := startList(t, Config{}, "a")
+	set := func(types ...string) {
+		h.eng.SetItems(provider, true, []watcher.WatchItem{{IdentityJSON: id("a"), Types: types}})
+	}
+	set("example_bucket")
+	h.awaitResync(0, anyItems)
+	set("example_bucket", "example_bucket_policy")
+	h.await("a second apply", func() bool { n, _ := in.counts(); return n == 2 })
+	in.mu.Lock()
+	got := in.set.Items[0].Types
+	in.mu.Unlock()
+	if !reflect.DeepEqual(got, []string{"example_bucket", "example_bucket_policy"}) {
+		t.Errorf("types applied = %v", got)
+	}
+	h.awaitResync(1, at("1", 1))
+
+	set("example_bucket", "example_bucket_policy")
+	h.await("the new version", func() bool { return h.f.Stats().Version == h.eng.Version() })
+	if n, _ := in.counts(); n != 2 {
+		t.Errorf("%d applies; the same types were applied again", n)
+	}
+}
+
+// An item that was uncovered and can be seen again goes out as any other. The
+// engine learns from it that the object is covered.
+func TestCoveredAgain(t *testing.T) {
+	in := newListInput(t, "a", "b")
+	in.denied = map[string]bool{id("b"): true}
+	h := start(t, Config{}, signals.Limits{}, in.attach)
+	h.eng.SetWatchSet(provider, id("a"), id("b"))
+	if items := h.awaitResync(0, anyItems); !items[1].Uncovered {
+		t.Fatalf("first resync = %+v", items)
+	}
+	in.objMu.Lock()
+	in.denied = nil
+	in.objMu.Unlock()
+	h.f.RequestResync(Reason{Cause: Relist})
+	if items := h.awaitResync(1, anyItems); !reflect.DeepEqual(items[1], watcher.ResyncItem{IdentityJSON: id("b"), ResourceVersion: "1"}) {
+		t.Errorf("second resync = %+v", items)
+	}
+}
+
 // Signals the engine could not take while a workspace was building its
 // identity table are sent again once the watch set moves, even when the move
 // leaves the identities as they were.

@@ -75,6 +75,12 @@ type WatchSet struct {
 // from the live object, so the engine's exact match holds.
 type WatchItem struct {
 	IdentityJSON string
+	// Types are the Terraform resource types that hold the identity in the
+	// workspaces that manage it, sorted: several resources can share one
+	// identity, such as a bucket and its settings. They help a watcher on a
+	// platform whose identities do not say what the object is. Empty from an
+	// engine that predates them. A signal does not name them.
+	Types []string
 	// ResourceVersion is the last resource version reported for the object,
 	// or empty. A watcher that resyncs with every object's version need not
 	// use it, since the engine compares. One that replays a log may use it to
@@ -133,7 +139,8 @@ type ResyncItem struct {
 	// Uncovered: the watcher cannot see this identity right now (it is
 	// forbidden to, it has not caught up, or the identity does not parse).
 	// Neither present nor absent; the engine counts it and reads nothing on
-	// its account.
+	// its account. It stays so for the drift source until a later item or
+	// signal for it, from the same source, says otherwise.
 	Uncovered bool
 	// Reason says why an item is uncovered or why its kind is absent.
 	Reason string

@@ -171,6 +171,24 @@ func TestIdentityEchoedVerbatim(t *testing.T) {
 	}
 }
 
+// The resource types that hold an identity come through as served, and their
+// absence, from an engine that predates them, is no error. No event names them.
+func TestWatchSetTypes(t *testing.T) {
+	c, fake := setup(t, signals.Config{}, false)
+	types := []string{"aws_s3_bucket", "aws_s3_bucket_versioning"}
+	fake.SetItems(provider, true, []watcher.WatchItem{{IdentityJSON: deployID, Types: types}, {IdentityJSON: cmID}})
+	ws, err := c.WatchSet(context.Background(), provider, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ws.Items) != 2 || !reflect.DeepEqual(ws.Items[0].Types, types) || ws.Items[1].Types != nil {
+		t.Errorf("items = %+v", ws.Items)
+	}
+	if b, _ := json.Marshal(signals.WatchItemJSON{Identity: json.RawMessage(cmID)}); strings.Contains(string(b), "types") {
+		t.Errorf("an item without types names them: %s", b)
+	}
+}
+
 // An identity that is not a JSON object is never sent.
 func TestIdentityMustBeAnObject(t *testing.T) {
 	c, fake := setup(t, signals.Config{}, false)

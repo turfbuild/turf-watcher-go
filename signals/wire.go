@@ -120,9 +120,11 @@ type WatchSetJSON struct {
 	Capped   bool            `json:"capped,omitempty"`
 }
 
-// WatchItemJSON is one watch set item: the identity as a JSON object.
+// WatchItemJSON is one watch set item: the identity as a JSON object, and the
+// resource types that hold it, from an engine that sends them.
 type WatchItemJSON struct {
 	Identity        json.RawMessage `json:"identity"`
+	Types           []string        `json:"types,omitempty"`
 	ResourceVersion string          `json:"resource_version,omitempty"`
 }
 

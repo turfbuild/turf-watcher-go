@@ -35,7 +35,7 @@ func (s *Server) Apply(spec WatchSetSpec) error {
 		if err := json.Compact(&b, id); err != nil {
 			return err
 		}
-		items = append(items, watcher.WatchItem{IdentityJSON: b.String(), ResourceVersion: it.ResourceVersion})
+		items = append(items, watcher.WatchItem{IdentityJSON: b.String(), Types: it.Types, ResourceVersion: it.ResourceVersion})
 	}
 	s.SetItems(spec.Provider, built, items)
 	return nil

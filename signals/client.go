@@ -159,7 +159,7 @@ func (c *Client) WatchSet(ctx context.Context, provider string, since int64) (wa
 		if len(id) == 0 || id[0] != '{' {
 			return watcher.WatchSet{}, fmt.Errorf("turf.Signals/WatchSet: an item's identity is not a JSON object: %s", truncate(string(id)))
 		}
-		ws.Items = append(ws.Items, watcher.WatchItem{IdentityJSON: string(id), ResourceVersion: it.ResourceVersion})
+		ws.Items = append(ws.Items, watcher.WatchItem{IdentityJSON: string(id), Types: it.Types, ResourceVersion: it.ResourceVersion})
 	}
 	return ws, nil
 }

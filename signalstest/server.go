@@ -512,7 +512,7 @@ func (s *Server) serveWatchSet(w http.ResponseWriter, r *http.Request) {
 			if st := s.sets[typ]; st != nil {
 				out.Built = st.built
 				for _, it := range st.items {
-					out.Items = append(out.Items, signals.WatchItemJSON{Identity: json.RawMessage(it.IdentityJSON), ResourceVersion: it.ResourceVersion})
+					out.Items = append(out.Items, signals.WatchItemJSON{Identity: json.RawMessage(it.IdentityJSON), Types: it.Types, ResourceVersion: it.ResourceVersion})
 				}
 			}
 			out.TimedOut = held && timedOut

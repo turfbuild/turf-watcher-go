@@ -86,6 +86,11 @@ Answer:
   sends it back exactly as given. The engine matches on its attributes and values, so a
   rebuilt identity that differs in any value, or that adds or drops a key, does not match.
 - **`resource_version`** is the last version the engine was told, when it has one.
+- **`types`** are the Terraform resource types that hold the identity in the workspaces that
+  manage it, sorted, such as `["aws_s3_bucket", "aws_s3_bucket_versioning"]`. It is a list
+  because several resources can share one identity. A watcher uses it where an identity does
+  not say what the object is; on a platform whose identities do, as on Kubernetes, it has no
+  need of it. It is absent from engines that predate it. Signals do not name types.
 - **`built: false`** means a workspace's table is not ready. Ask again shortly; the items
   given may be incomplete.
 - **`timed_out: true`** means the ceiling passed with no change.
@@ -93,8 +98,7 @@ Answer:
   before asking again.
 - **The version is the source's,** not the type's. It can move without these items changing.
 
-An identity's attributes are the provider's own, and a value may be null. An identity does
-not say which resource type it belongs to, and resources of several types can share one.
+An identity's attributes are the provider's own, and a value may be null.
 
 For `hashicorp/kubernetes`, an identity has `api_version`, `kind` and `name`, and
 `namespace` for a namespaced object. `kubernetes_manifest` records `namespace: ""` for a
@@ -183,6 +187,10 @@ Each item is one of:
   never synced). An object the watcher cannot see is never reported absent. A kind the
   platform does not serve at all is different: none of its objects can exist, so they are
   absent.
+
+An item marked uncovered stays so for that source until a later item or signal for it from
+the same source says otherwise. An item left out says nothing, so a watcher that can see the
+object again sends an item for it, or a signal.
 
 ### `build.turf.heartbeat`
 
