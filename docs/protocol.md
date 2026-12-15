@@ -237,7 +237,7 @@ The watcher is running and watching for this type.
 
 A workspace counts a source as live while it has heard from it within its limit, 90 seconds
 unless the workspace sets another. Any event counts. A watcher sends a heartbeat about every
-30 seconds.
+30 seconds, from the time it has a watch set to follow.
 
 ### Limits for one post
 
@@ -268,8 +268,10 @@ A larger resync is sent as several posts.
   is normal until a workspace binds it.
 - **`signals.accepted`** were for an object some workspace manages. **`signals.unknown`**
   were for an object none does: the watch set moved, or the type and identity were not sent
-  back as given. **`signals.invalid`** name no resource type, have an identity that is not a
-  JSON object, or are for a provider type the source does not cover. **`signals.marked`** is how many resources were queued for a confirming read.
+  back as given. **`signals.invalid`** have an identity that is not a JSON object, or are for
+  a provider type the source does not cover. A signal with no resource type is not invalid: it
+  means every object with that identity (see [Versions](#versions)). **`signals.marked`** is how
+  many resources were queued for a confirming read.
 - **`signals.building: true`** means a workspace was not ready and took nothing. Send again
   after the watch set moves.
 - **`resync.moved`** and **`resync.deleted`** are what the resync showed had changed.

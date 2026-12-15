@@ -76,7 +76,9 @@ func run(t *testing.T, cfg Config, eng watcher.Engine, attach func(Sink) Input) 
 		cfg.Source = source
 	}
 	cfg.CoalesceWindow = 10 * time.Millisecond
-	cfg.MinBackoff, cfg.MaxBackoff = 5*time.Millisecond, 20*time.Millisecond
+	if cfg.MinBackoff == 0 {
+		cfg.MinBackoff, cfg.MaxBackoff = 5*time.Millisecond, 20*time.Millisecond
+	}
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = time.Hour
 	}
@@ -359,10 +361,11 @@ func TestUnbuiltWatchSetIsPolled(t *testing.T) {
 	}
 }
 
-// Heartbeats flow on their interval, before any watch set when the input says
-// it is watching.
+// Heartbeats flow on their interval once a watch set is applied, an empty one
+// too, while the input says it is watching.
 func TestHeartbeat(t *testing.T) {
 	h, _ := startList(t, Config{HeartbeatInterval: 20 * time.Millisecond})
+	h.eng.SetWatchSet(provider)
 	h.await("three heartbeats", func() bool { return h.eng.Heartbeats() >= 3 })
 }
 
@@ -495,6 +498,7 @@ func TestTypesOfOneIdentityStayApart(t *testing.T) {
 func TestEngineTooOld(t *testing.T) {
 	in := newListInput(t, "a")
 	h := start(t, Config{HeartbeatInterval: 10 * time.Millisecond}, signals.Limits{}, in.attach)
+	h.eng.SetWatchSet(provider) // empty: an older engine cannot be told apart yet
 	h.await("a heartbeat", func() bool { return h.eng.Heartbeats() > 0 })
 	typeless := []watcher.WatchItem{{Object: watcher.Object{IdentityJSON: id("a").IdentityJSON}}}
 	h.eng.SetItems(provider, true, typeless)
@@ -504,8 +508,8 @@ func TestEngineTooOld(t *testing.T) {
 	if got := h.eng.Heartbeats(); got > n+1 { // one may have been under way
 		t.Errorf("%d heartbeats to an engine too old", got-n)
 	}
-	if applies, _ := in.counts(); applies != 0 {
-		t.Errorf("%d sets applied", applies)
+	if applies, stops := in.counts(); applies != 1 || stops != 1 {
+		t.Errorf("%d sets applied and %d stops; want the empty set's, then a stop", applies, stops)
 	}
 
 	h.eng.SetWatchSet(provider, id("a")) // upgraded
@@ -516,7 +520,7 @@ func TestEngineTooOld(t *testing.T) {
 
 	h.eng.SetItems(provider, true, typeless) // and back
 	h.awaitReady("Turf 1.7.1 or later")
-	h.await("the input to stop", func() bool { _, stops := in.counts(); return stops == 1 })
+	h.await("the input to stop", func() bool { _, stops := in.counts(); return stops == 2 })
 }
 
 // A watcher that starts against an engine too old never heartbeats, not even
@@ -685,20 +689,20 @@ func TestCappedLongPollWaits(t *testing.T) {
 	}
 }
 
-// Before any watch set, events name the provider as configured; readiness
-// waits for the first one.
+// Before any watch set there is no heartbeat, and readiness waits for the
+// first one. Events then name the provider as the engine spells it.
 func TestNotReadyBeforeTheWatchSet(t *testing.T) {
 	h, _ := startList(t, Config{HeartbeatInterval: 20 * time.Millisecond})
-	h.await("a heartbeat", func() bool { return h.eng.Heartbeats() > 0 })
-	if p := h.eng.HeartbeatEvents()[0].Provider; p != provider {
-		t.Errorf("heartbeat names %q", p)
-	}
 	h.awaitReady("no watch set")
+	time.Sleep(60 * time.Millisecond)
+	if n := h.eng.Heartbeats(); n != 0 {
+		t.Errorf("%d heartbeats before any watch set", n)
+	}
 	h.eng.SetWatchSet(provider)
 	h.awaitReady("")
 	h.await("the engine's spelling", func() bool {
 		hb := h.eng.HeartbeatEvents()
-		return hb[len(hb)-1].Provider == canonical
+		return len(hb) > 0 && hb[len(hb)-1].Provider == canonical
 	})
 }
 
@@ -903,5 +907,75 @@ func TestWarnLimiter(t *testing.T) {
 	w.log(l, slog.LevelWarn, "b", "m")
 	if got := buf.String(); strings.Count(got, "level=WARN") != 2 || strings.Count(got, "level=DEBUG") != 1 {
 		t.Errorf("logged:\n%s", got)
+	}
+}
+
+// A route that admits the watch set and refuses posts makes the feed stop and
+// start over on each refused heartbeat. It does so with backoff, not as fast as
+// the watch set can be read again.
+func TestPostOnlyRefusalBacksOff(t *testing.T) {
+	eng := signalstest.New(source, false)
+	eng.SetWatchSet(provider, id("a"))
+	post, _ := signals.Paths(source, false)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == post {
+			http.Error(w, "RBAC: access denied", http.StatusForbidden)
+			return
+		}
+		eng.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() { srv.CloseClientConnections(); srv.Close() })
+	client, err := signals.New(signals.Config{URL: srv.URL, Source: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := newListInput(t, "a")
+	_, stop := run(t, Config{HeartbeatInterval: 10 * time.Millisecond, MinBackoff: 50 * time.Millisecond,
+		MaxBackoff: 200 * time.Millisecond}, client, in.attach)
+	time.Sleep(600 * time.Millisecond)
+	stop()
+	if applies, _ := in.counts(); applies > 12 {
+		t.Errorf("%d sets applied in 600 ms against a route that refuses posts; want a pause between them", applies)
+	}
+}
+
+// A signal or resync item the engine could not read is dropped alone; the rest
+// go out.
+func TestBadObjectIsDroppedAlone(t *testing.T) {
+	h, in := startList(t, Config{}, "a")
+	h.eng.SetWatchSet(provider, id("a"))
+	h.awaitResync(0, anyItems)
+
+	h.f.Signal(watcher.Signal{Object: watcher.Object{IdentityJSON: id("a").IdentityJSON}, ResourceVersion: "2"})
+	h.f.Signal(watcher.Signal{Object: watcher.Object{ResourceType: id("a").ResourceType, IdentityJSON: `"a"`}, ResourceVersion: "2"})
+	in.move(id("a"), "2")
+	if s := h.awaitSignal(id("a")); s.ResourceVersion != "2" {
+		t.Errorf("signal = %+v", s)
+	}
+	if v := h.eng.Violations(); len(v) != 0 {
+		t.Errorf("violations: %v", v)
+	}
+
+	in.objMu.Lock()
+	in.objects[watcher.Object{IdentityJSON: `{"account":"1","name":"typeless"}`}] = "1"
+	in.objMu.Unlock()
+	h.f.RequestResync(Reason{Cause: Periodic})
+	h.awaitResync(1, func(it []watcher.ResyncItem) bool { return len(it) == 1 && it[0].Object == id("a") })
+}
+
+// Signals held while a workspace builds its table are coalesced by object, so
+// a long build costs one entry per object, not one per event.
+func TestHeldSignalsCoalesce(t *testing.T) {
+	f, err := New(Config{Provider: provider, Source: source, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, stubEngine{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.haveSet, f.version = true, 5
+	for i := 1; i <= 100; i++ {
+		f.hold([]entry{{Signal: sig("a", fmt.Sprint(i), i, nil), since: sec(i)}}, 5)
+	}
+	f.hold([]entry{{Signal: sig("b", "1", 1, nil), since: sec(1)}}, 5)
+	if len(f.held) != 2 || f.held[0].ResourceVersion != "100" || !f.held[0].since.Equal(sec(1)) {
+		t.Errorf("held = %+v", f.held)
 	}
 }

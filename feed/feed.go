@@ -122,7 +122,7 @@ type Feed struct {
 	metrics feedMetrics
 	q       *queue
 	refetch chan struct{} // an answer carried another watch set version
-	beatNow chan struct{} // the engine has answered; a heartbeat need not wait its turn
+	beatNow chan struct{} // the first watch set is applied; a heartbeat need not wait its turn
 	warn    warnLimiter
 
 	// inputMu keeps Apply, Stop and Resync apart, and haveSet in step with
@@ -132,7 +132,6 @@ type Feed struct {
 	mu      sync.Mutex
 	input   Input  // Run's
 	wire    string // the provider type as posted: the engine's spelling once known
-	heard   bool   // the engine has answered a watch set read and has not refused since
 	haveSet bool   // a set is applied and the engine has not refused since
 	version int64
 	items   []watcher.WatchItem
@@ -168,7 +167,15 @@ func New(cfg Config, engine watcher.Engine) (*Feed, error) {
 }
 
 // Signal implements Sink.
+//
+// A signal for an object the engine could not read (no resource type, or an
+// identity that is not a JSON object) is dropped with a warning, so that one
+// bug in the input does not hold up every other signal.
 func (f *Feed) Signal(s watcher.Signal) {
+	if err := s.Check(); err != nil {
+		f.warnf("bad-signal", "dropping a signal the engine could not read; this is a bug in the watcher", "err", err)
+		return
+	}
 	if s.ObservedAt.IsZero() {
 		s.ObservedAt = time.Now()
 	}
@@ -377,6 +384,12 @@ func (f *Feed) apply(ctx context.Context, ws watcher.WatchSet) {
 	f.haveSet = true
 	f.mu.Unlock()
 	f.log.Info("watch set applied", "version", ws.Version, "items", len(ws.Items))
+	if first {
+		select {
+		case f.beatNow <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // resyncLoop asks for the periodic resync.
@@ -389,15 +402,12 @@ func (f *Feed) resyncLoop(ctx context.Context) {
 }
 
 // watching says whether a heartbeat would be true, or why not. None goes out
-// before the engine has answered a watch set read: one too old for this
-// watcher takes heartbeats as any other, and would read its objects less often
-// on the word of a watcher that watches nothing.
+// before a watch set is applied: a watcher that watches nothing would have the
+// engine read its objects less often on its word. That covers an engine too
+// old for this watcher, which takes heartbeats as any other.
 func (f *Feed) watching() error {
-	f.mu.Lock()
-	heard := f.heard
-	f.mu.Unlock()
-	if !heard {
-		return errors.New("the engine has not answered with a watch set")
+	if !f.applied() {
+		return errors.New("no watch set applied yet")
 	}
 	return f.input.Watching()
 }
@@ -406,6 +416,7 @@ func (f *Feed) heartbeat(ctx context.Context) {
 	t := time.NewTicker(f.cfg.HeartbeatInterval)
 	defer t.Stop()
 	withheld := false
+	var b backoff
 	for {
 		if why := f.watching(); why != nil {
 			if !withheld {
@@ -421,7 +432,16 @@ func (f *Feed) heartbeat(ctx context.Context) {
 				f.log.Info("watching; heartbeats go out")
 			}
 			withheld = false
-			f.beat(ctx)
+			if f.beat(ctx) {
+				// Refused: the watch set is read again at once, and its
+				// answer pokes beatNow. Without a pause, a route that
+				// admits the watch set and refuses posts would loop.
+				if !sleep(ctx, b.next(f.cfg.MinBackoff, f.cfg.MaxBackoff)) {
+					return
+				}
+				continue
+			}
+			b.reset()
 		}
 		select {
 		case <-ctx.Done():
@@ -432,17 +452,20 @@ func (f *Feed) heartbeat(ctx context.Context) {
 	}
 }
 
-func (f *Feed) beat(ctx context.Context) {
+// beat posts a heartbeat, and reports whether the engine refused it.
+func (f *Feed) beat(ctx context.Context) bool {
 	ans, err := f.post(ctx, watcher.Batch{Provider: f.provider(), Heartbeat: true, HeartbeatAt: time.Now()})
 	switch {
 	case ctx.Err() != nil:
 	case f.refuse(err):
 		f.cutPoll()
+		return true
 	case err != nil:
 		f.log.Warn("heartbeat failed", "err", err)
 	default:
 		f.answered(ans)
 	}
+	return false
 }
 
 // deliver posts what the queue holds: signals first, then a resync if one is
@@ -549,6 +572,20 @@ func (f *Feed) sendSignals(ctx context.Context, batch []entry) error {
 	return nil
 }
 
+// readable drops, with a warning, the resync items the engine could not read,
+// so that one bug in the input does not fail every resync.
+func (f *Feed) readable(items []watcher.ResyncItem) []watcher.ResyncItem {
+	out := items[:0:0]
+	for _, it := range items {
+		if err := it.Check(); err != nil {
+			f.warnf("bad-resync-item", "dropping a resync item the engine could not read; this is a bug in the watcher", "err", err)
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
 // sendResync asks the input to make good a loss, and posts its report if it
 // has one. On an error the request is back in the queue.
 func (f *Feed) sendResync(ctx context.Context, req ResyncRequest) error {
@@ -563,6 +600,7 @@ func (f *Feed) sendResync(ctx context.Context, req ResyncRequest) error {
 	}
 	items, post := f.input.Resync(ctx, req)
 	f.inputMu.Unlock()
+	items = f.readable(items)
 	if !post {
 		f.log.Info("resync: nothing to report", "reason", req.String(), "dropped_signals", req.Dropped)
 		return nil
@@ -632,7 +670,20 @@ func (f *Feed) hold(batch []entry, posted int64) {
 		f.q.putBack(batch)
 		return
 	}
-	f.held = append(f.held, batch...)
+	// Coalesced by object, as the queue is, so that a table that takes long
+	// to build costs one entry per object and not one per event.
+	at := make(map[watcher.Object]int, len(f.held))
+	for i, e := range f.held {
+		at[e.Object] = i
+	}
+	for _, e := range batch {
+		if i, ok := at[e.Object]; ok {
+			f.held[i] = merge(f.held[i], e)
+			continue
+		}
+		at[e.Object] = len(f.held)
+		f.held = append(f.held, e)
+	}
 	f.log.Info("the engine is building an identity table; holding signals until the watch set moves", "signals", len(batch))
 }
 
@@ -671,7 +722,7 @@ func (f *Feed) refuse(err error) bool {
 	f.mu.Lock()
 	changed, stop, held := f.refused != why, f.haveSet, f.held
 	f.refused = why
-	f.heard, f.haveSet, f.items, f.held = false, false, nil, nil
+	f.haveSet, f.items, f.held = false, nil, nil
 	f.mu.Unlock()
 	f.q.clear(held)
 	if stop {
@@ -696,15 +747,9 @@ func (f *Feed) refuse(err error) bool {
 // refusal.
 func (f *Feed) accepted() {
 	f.mu.Lock()
-	was, first := f.refused, !f.heard
-	f.refused, f.heard = notRefused, true
+	was := f.refused
+	f.refused = notRefused
 	f.mu.Unlock()
-	if first {
-		select {
-		case f.beatNow <- struct{}{}:
-		default:
-		}
-	}
 	if was != notRefused {
 		f.log.Info("the engine answers the watcher again; resuming", "was", string(was))
 	}

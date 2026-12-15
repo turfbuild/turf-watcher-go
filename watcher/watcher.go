@@ -13,8 +13,11 @@
 package watcher
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"time"
 )
@@ -64,6 +67,27 @@ type Object struct {
 	// it. A watcher never rebuilds it from the live object, so the engine's
 	// exact match holds.
 	IdentityJSON string
+}
+
+// Check reports why the engine could not read o: no resource type, or an
+// identity that is not a JSON object. Such an object is a bug in the input.
+func (o Object) Check() error {
+	if o.ResourceType == "" {
+		return fmt.Errorf("the object with identity %s has no resource type", short(o.IdentityJSON))
+	}
+	raw := bytes.TrimSpace([]byte(o.IdentityJSON))
+	if len(raw) == 0 || raw[0] != '{' || !json.Valid(raw) {
+		return fmt.Errorf("identity %s is not a JSON object", short(o.IdentityJSON))
+	}
+	return nil
+}
+
+func short(s string) string {
+	const max = 200
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…"
 }
 
 // WatchSet is the engine's list of what one provider type's workspaces manage

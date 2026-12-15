@@ -317,14 +317,10 @@ func (c *Client) nextID() string {
 // identity is an object's identity as the event's JSON object, its bytes as
 // the engine served them. An object without a resource type names nothing.
 func identity(o watcher.Object) (json.RawMessage, error) {
-	if o.ResourceType == "" {
-		return nil, fmt.Errorf("the object with identity %s has no resource type", truncate(o.IdentityJSON))
+	if err := o.Check(); err != nil {
+		return nil, err
 	}
-	raw := bytes.TrimSpace([]byte(o.IdentityJSON))
-	if len(raw) == 0 || raw[0] != '{' || !json.Valid(raw) {
-		return nil, fmt.Errorf("identity %s is not a JSON object", truncate(o.IdentityJSON))
-	}
-	return raw, nil
+	return json.RawMessage(bytes.TrimSpace([]byte(o.IdentityJSON))), nil
 }
 
 func toAnswer(o AnswerJSON) watcher.Answer {
